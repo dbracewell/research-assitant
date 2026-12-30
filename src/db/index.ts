@@ -32,6 +32,24 @@ export function getDb(): Database.Database {
       created_at TEXT NOT NULL
     );
   `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS papers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      interest_id INTEGER NOT NULL,
+      source TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      doi TEXT,
+      title TEXT NOT NULL,
+      authors_json TEXT NOT NULL,
+      abstract TEXT,
+      published_at TEXT,
+      pdf_url TEXT,
+      landing_url TEXT,
+      created_at TEXT NOT NULL,
+      UNIQUE(interest_id, source, external_id),
+      FOREIGN KEY(interest_id) REFERENCES research_interests(id) ON DELETE CASCADE
+    );
+  `);
   return db;
 }
 
@@ -65,4 +83,74 @@ export function deleteInterest(db: Database.Database, id: number): boolean {
   const stmt = db.prepare(`DELETE FROM research_interests WHERE id = ?`);
   const info = stmt.run(id);
   return info.changes > 0;
+}
+
+export type Paper = {
+  id: number;
+  interest_id: number;
+  source: string;
+  external_id: string;
+  doi: string | null;
+  title: string;
+  authors_json: string;
+  abstract: string | null;
+  published_at: string | null;
+  pdf_url: string | null;
+  landing_url: string | null;
+  created_at: string;
+};
+
+export type PaperCreate = {
+  interest_id: number;
+  source: string;
+  external_id: string;
+  doi?: string | null;
+  title: string;
+  authors_json: string;
+  abstract?: string | null;
+  published_at?: string | null;
+  pdf_url?: string | null;
+  landing_url?: string | null;
+};
+
+export function listPapers(db: Database.Database, interestId?: number): Paper[] {
+  const base = `SELECT id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at FROM papers`;
+  if (interestId != null) {
+    const stmt = db.prepare(`${base} WHERE interest_id = ? ORDER BY created_at DESC`);
+    return stmt.all(interestId) as unknown as Paper[];
+  }
+  const stmt = db.prepare(`${base} ORDER BY created_at DESC`);
+  return stmt.all() as unknown as Paper[];
+}
+
+export function createPaper(db: Database.Database, data: PaperCreate): Paper | null {
+  const stmt = db.prepare(`
+    INSERT OR IGNORE INTO papers (
+      interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+  `);
+  try {
+    stmt.run(
+      data.interest_id,
+      data.source,
+      data.external_id,
+      data.doi ?? null,
+      data.title,
+      data.authors_json,
+      data.abstract ?? null,
+      data.published_at ?? null,
+      data.pdf_url ?? null,
+      data.landing_url ?? null
+    );
+  } catch {
+    return null;
+  }
+  const get = db.prepare(`SELECT id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at FROM papers WHERE interest_id = ? AND source = ? AND external_id = ?`);
+  const row = get.get(data.interest_id, data.source, data.external_id) as unknown as Paper | undefined;
+  return row ?? null;
+}
+
+export function getPaperById(db: Database.Database, id: number): Paper | undefined {
+  const stmt = db.prepare(`SELECT id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at FROM papers WHERE id = ?`);
+  return stmt.get(id) as unknown as Paper | undefined;
 }

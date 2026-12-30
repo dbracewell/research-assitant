@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
-import { getDb, createInterest, listInterests, deleteInterest } from '../db/index.js';
+import { getDb, createInterest, listInterests, deleteInterest, listPapers, createPaper, getInterestById } from '../db/index.js';
+import { ArxivFetcher, MAX_PAPERS_PER_SOURCE } from './fetchers.js';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 
@@ -44,6 +45,70 @@ app.delete('/api/interests/:id', (c) => {
     return c.json({ error: 'Not found' }, 404);
   }
   return c.body(null, 204);
+});
+
+app.get('/api/papers', (c) => {
+  const interestIdParam = c.req.query('interestId');
+  const interestId = interestIdParam ? Number(interestIdParam) : undefined;
+  if (interestIdParam && Number.isNaN(interestId!)) {
+    return c.json({ error: 'Invalid interestId' }, 400);
+  }
+  const db = getDb();
+  const papers = listPapers(db, interestId);
+  const out = papers.map(p => ({
+    id: p.id,
+    interest_id: p.interest_id,
+    source: p.source,
+    external_id: p.external_id,
+    title: p.title,
+    authors: JSON.parse(p.authors_json),
+    published_at: p.published_at,
+    pdf_url: p.pdf_url,
+    landing_url: p.landing_url,
+    created_at: p.created_at,
+  }));
+  return c.json(out);
+});
+
+app.post('/api/interests/:id/run', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (Number.isNaN(id)) {
+    return c.json({ success: false, error: 'Invalid id' }, 400);
+  }
+  const db = getDb();
+  const interest = getInterestById(db, id);
+  if (!interest) {
+    return c.json({ success: false, error: 'Interest not found' }, 404);
+  }
+  try {
+    const fetcher = new ArxivFetcher();
+    const candidates = await fetcher.fetchPapers(interest.query, MAX_PAPERS_PER_SOURCE);
+    let storedCount = 0;
+    const insertStmt = db.prepare(`
+      INSERT OR IGNORE INTO papers (
+        interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    `);
+    for (const cand of candidates) {
+      const info = insertStmt.run(
+        id,
+        fetcher.source,
+        cand.external_id,
+        cand.doi ?? null,
+        cand.title,
+        JSON.stringify(cand.authors),
+        cand.abstract ?? null,
+        cand.published_at ?? null,
+        cand.pdf_url ?? null,
+        cand.landing_url ?? null
+      );
+      if (info.changes > 0) storedCount++;
+    }
+    return c.json({ success: true, interestId: id, fetched: candidates.length, stored: storedCount });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown error';
+    return c.json({ success: false, error: message, interestId: id });
+  }
 });
 
 // Serve React build in production
