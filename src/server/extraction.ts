@@ -106,7 +106,7 @@ export async function extractPdfBuffer(buffer: Buffer): Promise<{ text: string; 
   let pageCount = 0;
   try {
     const info = await parser.getInfo();
-    pageCount = info.total ?? info.numPages ?? 0;
+    pageCount = (info as any).total ?? 0;
   } catch {
     // fallback
     pageCount = 0;
