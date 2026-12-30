@@ -1,0 +1,7 @@
+{
+  "setup": ["npm ci --ignore-scripts"],
+  "checks": {
+    "test": "npm test",
+    "build": "npm run build"
+  }
+}
