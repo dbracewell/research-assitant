@@ -1,0 +1,21 @@
+version: 1
+stack: node-hono-react
+env:
+  PORT: "18000"
+  DB_PATH: ".verify/research.db"
+  NODE_ENV: "development"
+setup:
+  - "mkdir -p .verify"
+services:
+  - name: backend
+    start: "npx tsx watch src/server/index.ts"
+    port: 18000
+    healthcheck: "http://127.0.0.1:18000/api/health"
+    healthcheck_timeout_sec: 15
+    log_file: ".verify/backend.log"
+tools:
+  - curl
+  - agent-browser
+cleanup:
+  - "rm -f .verify/research.db"
+  - "rm -f .verify/backend.log"

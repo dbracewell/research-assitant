@@ -1,0 +1,7 @@
+{
+  "setup": ["npm ci"],
+  "checks": {
+    "test": "npm test",
+    "build": "npm run build"
+  }
+}
