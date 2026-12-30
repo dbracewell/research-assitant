@@ -3,6 +3,7 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
 import { getDb, createInterest, listInterests, deleteInterest, listPapers, createPaper, getInterestById } from '../db/index.js';
 import { ArxivFetcher, MAX_PAPERS_PER_SOURCE } from './fetchers.js';
+import { extractPaperById } from './extraction.js';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 
@@ -66,6 +67,11 @@ app.get('/api/papers', (c) => {
     pdf_url: p.pdf_url,
     landing_url: p.landing_url,
     created_at: p.created_at,
+    extraction_status: p.extraction_status ?? null,
+    page_count: p.page_count ?? null,
+    word_count: p.word_count ?? null,
+    extracted_text: p.extracted_text ?? null,
+    extraction_error: p.extraction_error ?? null,
   }));
   return c.json(out);
 });
@@ -109,6 +115,15 @@ app.post('/api/interests/:id/run', async (c) => {
     const message = err instanceof Error ? err.message : 'Unknown error';
     return c.json({ success: false, error: message, interestId: id });
   }
+});
+
+app.post('/api/papers/:id/extract', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (Number.isNaN(id)) {
+    return c.json({ success: false, error: 'Invalid id' }, 400);
+  }
+  const result = await extractPaperById(id);
+  return c.json({ success: result.success, paperId: id, pageCount: result.pageCount ?? null, wordCount: result.wordCount ?? null, error: result.error ?? null });
 });
 
 // Serve React build in production

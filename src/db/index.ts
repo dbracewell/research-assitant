@@ -50,6 +50,12 @@ export function getDb(): Database.Database {
       FOREIGN KEY(interest_id) REFERENCES research_interests(id) ON DELETE CASCADE
     );
   `);
+  // Migration for extraction columns
+  try { db.exec(`ALTER TABLE papers ADD COLUMN extraction_status TEXT DEFAULT 'pending'`); } catch {}
+  try { db.exec(`ALTER TABLE papers ADD COLUMN page_count INTEGER`); } catch {}
+  try { db.exec(`ALTER TABLE papers ADD COLUMN word_count INTEGER`); } catch {}
+  try { db.exec(`ALTER TABLE papers ADD COLUMN extracted_text TEXT`); } catch {}
+  try { db.exec(`ALTER TABLE papers ADD COLUMN extraction_error TEXT`); } catch {}
   return db;
 }
 
@@ -98,6 +104,11 @@ export type Paper = {
   pdf_url: string | null;
   landing_url: string | null;
   created_at: string;
+  extraction_status?: string | null;
+  page_count?: number | null;
+  word_count?: number | null;
+  extracted_text?: string | null;
+  extraction_error?: string | null;
 };
 
 export type PaperCreate = {
@@ -114,7 +125,7 @@ export type PaperCreate = {
 };
 
 export function listPapers(db: Database.Database, interestId?: number): Paper[] {
-  const base = `SELECT id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at FROM papers`;
+  const base = `SELECT id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at, extraction_status, page_count, word_count, extracted_text, extraction_error FROM papers`;
   if (interestId != null) {
     const stmt = db.prepare(`${base} WHERE interest_id = ? ORDER BY created_at DESC`);
     return stmt.all(interestId) as unknown as Paper[];
@@ -145,12 +156,12 @@ export function createPaper(db: Database.Database, data: PaperCreate): Paper | n
   } catch {
     return null;
   }
-  const get = db.prepare(`SELECT id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at FROM papers WHERE interest_id = ? AND source = ? AND external_id = ?`);
+  const get = db.prepare(`SELECT id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at, extraction_status, page_count, word_count, extracted_text, extraction_error FROM papers WHERE interest_id = ? AND source = ? AND external_id = ?`);
   const row = get.get(data.interest_id, data.source, data.external_id) as unknown as Paper | undefined;
   return row ?? null;
 }
 
 export function getPaperById(db: Database.Database, id: number): Paper | undefined {
-  const stmt = db.prepare(`SELECT id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at FROM papers WHERE id = ?`);
+  const stmt = db.prepare(`SELECT id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at, extraction_status, page_count, word_count, extracted_text, extraction_error FROM papers WHERE id = ?`);
   return stmt.get(id) as unknown as Paper | undefined;
 }
