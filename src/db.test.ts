@@ -11,7 +11,7 @@ describe('Research interests persistence', () => {
   let db: DBType;
 
   beforeEach(() => {
-    dbPath = join(tmpdir(), `test-db-${Date.now()}.db`);
+    dbPath = join(tmpdir(), `test-db-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
     process.env.DB_PATH = dbPath;
     const dir = dbPath.substring(0, dbPath.lastIndexOf('/'));
     mkdirSync(dir, { recursive: true });

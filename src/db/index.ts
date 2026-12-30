@@ -9,10 +9,13 @@ export type ResearchInterest = {
   created_at: string;
 };
 
-const DB_PATH = process.env.DB_PATH ?? join(process.cwd(), 'data', 'research.db');
+function getDbPath() {
+  return process.env.DB_PATH ?? join(process.cwd(), 'data', 'research.db');
+}
 
 function ensureDir() {
-  const dir = DB_PATH.substring(0, DB_PATH.lastIndexOf('/'));
+  const path = getDbPath();
+  const dir = path.substring(0, path.lastIndexOf('/'));
   try {
     mkdirSync(dir, { recursive: true });
   } catch {}
@@ -20,7 +23,7 @@ function ensureDir() {
 
 export function getDb(): Database.Database {
   ensureDir();
-  const db = new Database(DB_PATH);
+  const db = new Database(getDbPath());
   db.exec(`
     CREATE TABLE IF NOT EXISTS research_interests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
