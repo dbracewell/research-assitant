@@ -34,6 +34,29 @@ export function truncateText(s: string, maxChars: number): string {
   return (lastSpace > 0 ? cut.slice(0, lastSpace) : cut) + '…';
 }
 
+// Node's undici reports proxy-tunnel refusals as a bare "fetch failed"
+// TypeError; its `cause` carries the real reason (e.g. "connect ECONNREFUSED",
+// "fetch failed" again, or a proxy HTTP error). Surface the deepest cause so
+// a failed extraction names what actually happened instead of "fetch failed".
+export function fetchErrorMessage(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) {
+    return fallback;
+  }
+  let message = err.message;
+  let cause: unknown = err.cause;
+  let depth = 0;
+  // Follow the cause chain to its last non-empty message. Undici may repeat
+  // "fetch failed" at every level, so duplicate messages do not stop the walk.
+  while (cause instanceof Error && depth < 5) {
+    if (cause.message) {
+      message = cause.message;
+    }
+    cause = cause.cause;
+    depth++;
+  }
+  return message || fallback;
+}
+
 export async function downloadPdf(url: string): Promise<Buffer> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), PDF_DOWNLOAD_TIMEOUT_MS);
@@ -136,8 +159,8 @@ export async function extractPaperById(paperId: number, db?: Database.Database):
       WHERE id = ?
     `).run('extracted', pageCount, wordCount, text, paperId);
     return { success: true, pageCount, wordCount, text };
-  } catch (err: any) {
-    const msg = err instanceof Error ? err.message : 'Unknown error';
+  } catch (err) {
+    const msg = fetchErrorMessage(err, 'Unknown error');
     database.prepare(`UPDATE papers SET extraction_status = ?, extraction_error = ? WHERE id = ?`).run('failed', msg, paperId);
     return { success: false, error: msg };
   }
