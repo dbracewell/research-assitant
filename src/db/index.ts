@@ -87,6 +87,9 @@ export function getDb(): Database.Database {
   try { db.exec(`ALTER TABLE papers ADD COLUMN analysis_status TEXT DEFAULT 'pending'`); } catch {}
   try { db.exec(`ALTER TABLE papers ADD COLUMN summary TEXT`); } catch {}
   try { db.exec(`ALTER TABLE papers ADD COLUMN analysis_error TEXT`); } catch {}
+  // Migration for triage columns (dismissal and personal notes)
+  try { db.exec(`ALTER TABLE papers ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0`); } catch {}
+  try { db.exec(`ALTER TABLE papers ADD COLUMN note TEXT`); } catch {}
   // Research ideas table
   db.exec(`
     CREATE TABLE IF NOT EXISTS research_ideas (
@@ -99,6 +102,9 @@ export function getDb(): Database.Database {
       FOREIGN KEY(paper_id) REFERENCES papers(id) ON DELETE CASCADE
     );
   `);
+  // Migration for triage columns (starring and personal notes)
+  try { db.exec(`ALTER TABLE research_ideas ADD COLUMN starred INTEGER NOT NULL DEFAULT 0`); } catch {}
+  try { db.exec(`ALTER TABLE research_ideas ADD COLUMN note TEXT`); } catch {}
   return db;
 }
 
@@ -185,6 +191,8 @@ export type Paper = {
   analysis_status?: string | null;
   summary?: string | null;
   analysis_error?: string | null;
+  dismissed?: number | null;
+  note?: string | null;
 };
 
 export type PaperCreate = {
@@ -200,16 +208,28 @@ export type PaperCreate = {
   landing_url?: string | null;
 };
 
-export const PAPER_COLUMNS = `id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at, extraction_status, page_count, word_count, extracted_text, extraction_error, analysis_status, summary, analysis_error`;
+export const PAPER_COLUMNS = `id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at, extraction_status, page_count, word_count, extracted_text, extraction_error, analysis_status, summary, analysis_error, dismissed, note`;
 
-export function listPapers(db: Database.Database, interestId?: number): Paper[] {
-  const base = `SELECT ${PAPER_COLUMNS} FROM papers`;
-  if (interestId != null) {
-    const stmt = db.prepare(`${base} WHERE interest_id = ? ORDER BY created_at DESC`);
-    return stmt.all(interestId) as unknown as Paper[];
+export type PaperListOptions = {
+  interestId?: number;
+  includeDismissed?: boolean;
+};
+
+export function listPapers(db: Database.Database, options: number | PaperListOptions = {}): Paper[] {
+  // Accepts a legacy positional interestId, or an options object.
+  const opts = typeof options === 'number' ? { interestId: options } : options;
+  const where: string[] = [];
+  const params: number[] = [];
+  if (opts.interestId != null) {
+    where.push('interest_id = ?');
+    params.push(opts.interestId);
   }
-  const stmt = db.prepare(`${base} ORDER BY created_at DESC`);
-  return stmt.all() as unknown as Paper[];
+  if (!opts.includeDismissed) {
+    where.push(`IFNULL(dismissed, 0) = 0`);
+  }
+  const whereClause = where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '';
+  const stmt = db.prepare(`SELECT ${PAPER_COLUMNS} FROM papers${whereClause} ORDER BY created_at DESC`);
+  return stmt.all(...params) as unknown as Paper[];
 }
 
 export function createPaper(db: Database.Database, data: PaperCreate): Paper | null {
@@ -244,6 +264,22 @@ export function getPaperById(db: Database.Database, id: number): Paper | undefin
   return stmt.get(id) as unknown as Paper | undefined;
 }
 
+export type PaperTriageUpdate = {
+  dismissed?: boolean;
+  note?: string;
+};
+
+export function updatePaperTriage(db: Database.Database, id: number, data: PaperTriageUpdate): Paper | undefined {
+  const current = getPaperById(db, id);
+  if (!current) return undefined;
+  const dismissed = data.dismissed === undefined
+    ? (current.dismissed ?? 0)
+    : (data.dismissed ? 1 : 0);
+  const note = data.note === undefined ? current.note ?? null : (data.note === '' ? null : data.note);
+  db.prepare(`UPDATE papers SET dismissed = ?, note = ? WHERE id = ?`).run(dismissed, note, id);
+  return getPaperById(db, id);
+}
+
 export type ResearchIdea = {
   id: number;
   paper_id: number;
@@ -251,7 +287,28 @@ export type ResearchIdea = {
   gap_description: string;
   proposed_followup: string;
   created_at: string;
+  starred?: number | null;
+  note?: string | null;
 };
+
+export type IdeaTriageUpdate = {
+  starred?: boolean;
+  note?: string;
+};
+
+export function updateIdeaTriage(db: Database.Database, id: number, data: IdeaTriageUpdate): ResearchIdea | undefined {
+  const get = db.prepare(
+    `SELECT id, paper_id, title, gap_description, proposed_followup, created_at, starred, note FROM research_ideas WHERE id = ?`
+  );
+  const current = get.get(id) as unknown as ResearchIdea | undefined;
+  if (!current) return undefined;
+  const starred = data.starred === undefined
+    ? (current.starred ?? 0)
+    : (data.starred ? 1 : 0);
+  const note = data.note === undefined ? current.note ?? null : (data.note === '' ? null : data.note);
+  db.prepare(`UPDATE research_ideas SET starred = ?, note = ? WHERE id = ?`).run(starred, note, id);
+  return get.get(id) as unknown as ResearchIdea | undefined;
+}
 
 export function setAnalysisState(
   db: Database.Database,
@@ -280,9 +337,11 @@ export function replacePaperIdeas(db: Database.Database, paperId: number, ideas:
   return ideas.length;
 }
 
+const IDEA_COLUMNS = `id, paper_id, title, gap_description, proposed_followup, created_at, starred, note`;
+
 export function listIdeasForPaper(db: Database.Database, paperId: number): ResearchIdea[] {
   const stmt = db.prepare(
-    `SELECT id, paper_id, title, gap_description, proposed_followup, created_at FROM research_ideas WHERE paper_id = ? ORDER BY created_at, id`,
+    `SELECT ${IDEA_COLUMNS} FROM research_ideas WHERE paper_id = ? ORDER BY created_at, id`,
   );
   return stmt.all(paperId) as unknown as ResearchIdea[];
 }
@@ -293,12 +352,14 @@ export type ResearchIdeaWithPaper = ResearchIdea & {
   pdf_url: string | null;
 };
 
-export function listAllIdeas(db: Database.Database): ResearchIdeaWithPaper[] {
+export function listAllIdeas(db: Database.Database, options: { starredOnly?: boolean } = {}): ResearchIdeaWithPaper[] {
+  const where = options.starredOnly ? ` WHERE IFNULL(ri.starred, 0) = 1` : '';
   const stmt = db.prepare(`
-    SELECT ri.id, ri.paper_id, ri.title, ri.gap_description, ri.proposed_followup, ri.created_at,
+    SELECT ri.id, ri.paper_id, ri.title, ri.gap_description, ri.proposed_followup, ri.created_at, ri.starred, ri.note,
            p.title AS paper_title, p.pdf_url
     FROM research_ideas ri
     JOIN papers p ON p.id = ri.paper_id
+    ${where}
     ORDER BY ri.created_at DESC, ri.id DESC
   `);
   return stmt.all() as unknown as ResearchIdeaWithPaper[];

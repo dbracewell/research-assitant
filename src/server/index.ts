@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
-import { getDb, createInterest, listInterests, deleteInterestWithRuns, listPapers, getInterestById, updateInterest, listIdeasForPaper, listAllIdeas, listRuns, type InterestUpdate } from '../db/index.js';
+import { getDb, createInterest, listInterests, deleteInterestWithRuns, listPapers, getInterestById, updateInterest, listIdeasForPaper, listAllIdeas, listRuns, updateIdeaTriage, updatePaperTriage, type InterestUpdate } from '../db/index.js';
+import { IdeaTriageSchema, PaperTriageSchema } from '../validation.js';
 import { extractPaperById } from './extraction.js';
 import { analyzePaperById } from './analysis.js';
 import { runPipelineForInterest, validateCronExpression, getNextRunTime, DEFAULT_SOURCES } from './pipeline.js';
@@ -151,8 +152,10 @@ app.get('/api/papers', (c) => {
   if (interestIdParam && Number.isNaN(interestId!)) {
     return c.json({ error: 'Invalid interestId' }, 400);
   }
+  const includeParam = c.req.query('includeDismissed');
+  const includeDismissed = includeParam === 'true' || includeParam === '1';
   const db = getDb();
-  const papers = listPapers(db, interestId);
+  const papers = listPapers(db, { interestId, includeDismissed });
   const out = papers.map(p => ({
     id: p.id,
     interest_id: p.interest_id,
@@ -172,6 +175,8 @@ app.get('/api/papers', (c) => {
     analysis_status: p.analysis_status ?? null,
     summary: p.summary ?? null,
     analysis_error: p.analysis_error ?? null,
+    dismissed: p.dismissed ?? 0,
+    note: p.note ?? null,
   }));
   return c.json(out);
 });
@@ -244,6 +249,72 @@ app.post('/api/papers/:id/analyze', async (c) => {
   }
   const result = await analyzePaperById(id);
   return c.json({ success: result.kind === 'analyzed', paperId: id, ideaCount: result.kind === 'analyzed' ? result.ideaCount : null, error: result.kind === 'failed' ? result.error : null });
+});
+
+app.patch('/api/ideas/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (Number.isNaN(id)) {
+    return c.json({ error: 'Invalid id' }, 400);
+  }
+  const body = await c.req.json().catch(() => null);
+  const parsed = IdeaTriageSchema.partial().safeParse(body);
+  if (!parsed.success) {
+    return c.json({ errors: parsed.error.flatten() }, 400);
+  }
+  const db = getDb();
+  const updated = updateIdeaTriage(db, id, parsed.data);
+  if (!updated) {
+    return c.json({ error: 'Idea not found' }, 404);
+  }
+  return c.json({
+    id: updated.id,
+    paper_id: updated.paper_id,
+    title: updated.title,
+    gap_description: updated.gap_description,
+    proposed_followup: updated.proposed_followup,
+    created_at: updated.created_at,
+    starred: updated.starred ?? 0,
+    note: updated.note ?? null,
+  });
+});
+
+app.patch('/api/papers/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (Number.isNaN(id)) {
+    return c.json({ error: 'Invalid id' }, 400);
+  }
+  const body = await c.req.json().catch(() => null);
+  const parsed = PaperTriageSchema.partial().safeParse(body);
+  if (!parsed.success) {
+    return c.json({ errors: parsed.error.flatten() }, 400);
+  }
+  const db = getDb();
+  const updated = updatePaperTriage(db, id, parsed.data);
+  if (!updated) {
+    return c.json({ error: 'Paper not found' }, 404);
+  }
+  return c.json({
+    id: updated.id,
+    interest_id: updated.interest_id,
+    source: updated.source,
+    external_id: updated.external_id,
+    title: updated.title,
+    authors: JSON.parse(updated.authors_json),
+    published_at: updated.published_at,
+    pdf_url: updated.pdf_url,
+    landing_url: updated.landing_url,
+    created_at: updated.created_at,
+    extraction_status: updated.extraction_status ?? null,
+    page_count: updated.page_count ?? null,
+    word_count: updated.word_count ?? null,
+    extracted_text: updated.extracted_text ?? null,
+    extraction_error: updated.extraction_error ?? null,
+    analysis_status: updated.analysis_status ?? null,
+    summary: updated.summary ?? null,
+    analysis_error: updated.analysis_error ?? null,
+    dismissed: updated.dismissed ?? 0,
+    note: updated.note ?? null,
+  });
 });
 
 // Serve React build in production
