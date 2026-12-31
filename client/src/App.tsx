@@ -5,6 +5,7 @@ type Interest = {
   name: string;
   query: string;
   created_at: string;
+  sources_enabled?: string;
 };
 
 type Paper = {
@@ -45,6 +46,7 @@ export default function App() {
   const [interests, setInterests] = useState<Interest[]>([]);
   const [name, setName] = useState('');
   const [query, setQuery] = useState('');
+  const [sources, setSources] = useState({ arxiv: true, openalex: true, acl_anthology: true });
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -101,7 +103,7 @@ export default function App() {
       const res = await fetch('/api/interests', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, query }),
+        body: JSON.stringify({ name, query, sources }),
       });
       if (!res.ok) {
         const data = await res.json();
@@ -112,6 +114,7 @@ export default function App() {
       }
       setName('');
       setQuery('');
+      setSources({ arxiv: true, openalex: true, acl_anthology: true });
       await load();
     } catch {
       setError('Network error');
@@ -149,6 +152,10 @@ export default function App() {
         setRunError(data.error ?? 'Run failed');
       } else {
         await loadPapers(id);
+        if (data.warnings && data.warnings.length > 0) {
+          const msgs = data.warnings.map((w: any) => `${w.source}: ${w.error}`).join('; ');
+          setRunError(`Warnings: ${msgs}`);
+        }
       }
     } catch {
       setRunError('Network error');
@@ -194,21 +201,31 @@ export default function App() {
       <form onSubmit={handleSubmit} style={{ display: 'grid', gap: '0.5rem', marginBottom: '1rem' }}>
         <input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
         <input placeholder="Query" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <div style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
+          <label><input type="checkbox" checked={sources.arxiv} onChange={e => setSources(s => ({ ...s, arxiv: e.target.checked }))} /> arXiv</label>
+          <label><input type="checkbox" checked={sources.openalex} onChange={e => setSources(s => ({ ...s, openalex: e.target.checked }))} /> OpenAlex</label>
+          <label><input type="checkbox" checked={sources.acl_anthology} onChange={e => setSources(s => ({ ...s, acl_anthology: e.target.checked }))} /> ACL Anthology</label>
+        </div>
         <button type="submit" disabled={loading}>Add</button>
         {error && <div style={{ color: 'red' }}>{error}</div>}
       </form>
       <ul>
-        {interests.map((i) => (
+        {interests.map((i) => {
+          const src = i.sources_enabled ? JSON.parse(i.sources_enabled) : { arxiv: true, openalex: true, acl_anthology: true };
+          const srcList = [src.arxiv ? 'arxiv' : null, src.openalex ? 'openalex' : null, src.acl_anthology ? 'acl_anthology' : null].filter(Boolean).join(', ');
+          return (
           <li key={i.id} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem', alignItems: 'center' }}>
             <div>
               <strong onClick={() => handleSelect(i.id)} style={{ cursor: 'pointer' }}>{i.name}</strong> — <em>{i.query}</em>
+              <div style={{ fontSize: '0.85rem', color: '#666' }}>Sources: {srcList || 'none'}</div>
             </div>
             <div style={{ display: 'flex', gap: '0.5rem' }}>
               <button onClick={() => handleRun(i.id)} disabled={running && selectedId === i.id}>Run Search</button>
               <button onClick={() => handleDelete(i.id)}>Delete</button>
             </div>
           </li>
-        ))}
+          );
+        })}
       </ul>
       {selectedId && (
         <div style={{ marginTop: '2rem' }}>

@@ -7,6 +7,7 @@ export type ResearchInterest = {
   name: string;
   query: string;
   created_at: string;
+  sources_enabled?: string;
 };
 
 function getDbPath() {
@@ -32,6 +33,12 @@ export function getDb(): Database.Database {
       created_at TEXT NOT NULL
     );
   `);
+  // Migration for sources_enabled
+  try { db.exec(`ALTER TABLE research_interests ADD COLUMN sources_enabled TEXT`); } catch {}
+  // Set default for existing rows
+  try {
+    db.exec(`UPDATE research_interests SET sources_enabled = '{\"arxiv\":true,\"openalex\":true,\"acl_anthology\":true}' WHERE sources_enabled IS NULL`);
+  } catch {}
   db.exec(`
     CREATE TABLE IF NOT EXISTS papers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,30 +82,42 @@ export function getDb(): Database.Database {
   return db;
 }
 
-export type InterestCreate = { name: string; query: string };
+export type InterestCreate = { name: string; query: string; sources_enabled?: string };
 
 export function createInterest(db: Database.Database, data: InterestCreate): ResearchInterest {
+  const sources = data.sources_enabled ?? '{"arxiv":true,"openalex":true,"acl_anthology":true}';
   const stmt = db.prepare(
-    `INSERT INTO research_interests (name, query, created_at) VALUES (?, ?, datetime('now'))`
+    `INSERT INTO research_interests (name, query, created_at, sources_enabled) VALUES (?, ?, datetime('now'), ?)`
   );
-  const info = stmt.run(data.name, data.query);
+  const info = stmt.run(data.name, data.query, sources);
   const id = Number(info.lastInsertRowid);
   return getInterestById(db, id)!;
 }
 
 export function listInterests(db: Database.Database): ResearchInterest[] {
   const stmt = db.prepare(
-    `SELECT id, name, query, created_at FROM research_interests ORDER BY created_at DESC`
+    `SELECT id, name, query, created_at, sources_enabled FROM research_interests ORDER BY created_at DESC`
   );
   return stmt.all() as unknown as ResearchInterest[];
 }
 
 export function getInterestById(db: Database.Database, id: number): ResearchInterest | undefined {
   const stmt = db.prepare(
-    `SELECT id, name, query, created_at FROM research_interests WHERE id = ?`
+    `SELECT id, name, query, created_at, sources_enabled FROM research_interests WHERE id = ?`
   );
   const row = stmt.get(id) as unknown as ResearchInterest | undefined;
   return row ?? undefined;
+}
+
+export function updateInterest(db: Database.Database, id: number, data: Partial<Pick<ResearchInterest, 'name' | 'query' | 'sources_enabled'>>): ResearchInterest | undefined {
+  const current = getInterestById(db, id);
+  if (!current) return undefined;
+  const name = data.name ?? current.name;
+  const query = data.query ?? current.query;
+  const sources_enabled = data.sources_enabled ?? current.sources_enabled;
+  const stmt = db.prepare(`UPDATE research_interests SET name = ?, query = ?, sources_enabled = ? WHERE id = ?`);
+  stmt.run(name, query, sources_enabled, id);
+  return getInterestById(db, id);
 }
 
 export function deleteInterest(db: Database.Database, id: number): boolean {
