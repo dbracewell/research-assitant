@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import Database from 'better-sqlite3';
 import { getDb, getPaperById, setAnalysisState, replacePaperIdeas } from '../db/index.js';
+import { fetchErrorMessage } from './extraction.js';
 
 export const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS ?? 120000);
 export const LLM_PROMPT_MAX_CHARS = Number(process.env.LLM_PROMPT_MAX_CHARS ?? 120000);
@@ -175,7 +176,7 @@ export async function analyzePaperById(paperId: number, db?: Database.Database):
     tx(analysis);
     return { kind: 'analyzed', ideaCount: analysis.ideas.length };
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unknown LLM error';
+    const message = fetchErrorMessage(err, 'Unknown LLM error');
     setAnalysisState(database, paperId, 'failed', null, message);
     return { kind: 'failed', error: message };
   }

@@ -381,20 +381,24 @@ export default function App() {
   };
 
   const handleRun = async (id: number) => {
+    setSelectedId(id);
+    setTab('papers');
     setRunning(true);
     setRunError(null);
     try {
       const res = await fetch(`/api/interests/${id}/run`, { method: 'POST' });
       const data = await res.json();
+      const paperCount = Number(data.stored ?? 0);
       if (!data.success) {
         setRunError(data.error ?? 'Run failed');
-      } else {
-        await loadPapers(id);
-        if (data.warnings && data.warnings.length > 0) {
-          const msgs = data.warnings.map((w: any) => `${w.source}: ${w.error}`).join('; ');
-          setRunError(`Warnings: ${msgs}`);
-        }
+      } else if (paperCount === 0) {
+        setRunError('Run finished but no new papers were found.');
       }
+      if (data.warnings && data.warnings.length > 0) {
+        const msgs = data.warnings.map((w: any) => `${w.source}: ${w.error}`).join('; ');
+        setRunError((prev) => `${prev ? prev + ' ' : ''}Source warnings: ${msgs}`);
+      }
+      await loadPapers(id, showDismissed);
     } catch {
       setRunError('Network error');
     } finally {
@@ -436,6 +440,11 @@ export default function App() {
   return (
     <div style={{ maxWidth: 800, margin: '2rem auto', fontFamily: 'system-ui' }}>
       <h1>Research Interests</h1>
+      {runError && !selectedId && (
+        <div style={{ color: 'red', background: '#fff0f0', border: '1px solid #f5c2c2', borderRadius: '4px', padding: '0.5rem', marginBottom: '1rem' }}>
+          {runError}
+        </div>
+      )}
       <form onSubmit={handleSubmit} style={{ display: 'grid', gap: '0.5rem', marginBottom: '1rem' }}>
         <input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
         <input placeholder="Query" value={query} onChange={(e) => setQuery(e.target.value)} />
@@ -508,7 +517,11 @@ export default function App() {
       {selectedId && (
         <div style={{ marginTop: '2rem' }}>
           <h2>Papers</h2>
-          {runError && <div style={{ color: 'red', marginBottom: '0.5rem' }}>{runError}</div>}
+          {runError && (
+            <div style={{ color: 'red', background: '#fff0f0', border: '1px solid #f5c2c2', borderRadius: '4px', padding: '0.5rem', marginBottom: '0.5rem' }}>
+              {runError}
+            </div>
+          )}
           {running && <div>Running search...</div>}
           <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.75rem' }}>
             <button
