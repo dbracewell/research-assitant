@@ -109,3 +109,127 @@ export class ArxivFetcher implements PaperSourceFetcher {
     return `https://arxiv.org/pdf/${arxivId}.pdf`;
   }
 }
+
+export class OpenAlexFetcher implements PaperSourceFetcher {
+  source = 'openalex';
+  private baseUrl = process.env.OPENALEX_API_URL ?? 'https://api.openalex.org/works';
+  private timeoutMs = Number(process.env.OPENALEX_TIMEOUT_MS ?? 15000);
+  private mailto = process.env.OPENALEX_MAILTO ?? '';
+
+  async fetchPapers(query: string, maxResults: number): Promise<PaperCandidate[]> {
+    const params = new URLSearchParams();
+    params.set('search', query);
+    params.set('filter', 'open_access.is_oa:true');
+    params.set('per_page', String(maxResults));
+    params.set('mailto', this.mailto);
+    // Optional polite pool param
+    const url = `${this.baseUrl}?${params.toString()}`;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'ResearchAssistant/1.0 (+https://research-assistant.local)',
+          'Accept': 'application/json',
+        },
+      });
+      if (!res.ok) {
+        throw new Error(`OpenAlex request failed with ${res.status}`);
+      }
+      const json = await res.json();
+      const works = json.results ?? [];
+      return this.mapWorks(works);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  mapWorks(works: any[]): PaperCandidate[] {
+    const candidates: PaperCandidate[] = [];
+    for (const w of works) {
+      const oa = w.open_access;
+      if (!oa?.is_oa) continue;
+      const oaUrl = oa.oa_url;
+      if (!oaUrl) continue;
+      // Keep only works with a usable open-access PDF URL
+      const isPdf = typeof oaUrl === 'string' && oaUrl.toLowerCase().endsWith('.pdf');
+      if (!isPdf) continue;
+      const authors = (w.authorships ?? []).map((a: any) => a.author?.display_name).filter(Boolean);
+      const external_id = w.id?.split('/').pop() ?? w.id ?? '';
+      const candidate: PaperCandidate = {
+        external_id,
+        doi: w.doi ?? null,
+        title: w.title ?? '',
+        authors,
+        abstract: null,
+        published_at: w.publication_date ?? null,
+        pdf_url: oaUrl,
+        landing_url: w.primary_location?.landing_page_url ?? null,
+      };
+      candidates.push(candidate);
+    }
+    return candidates;
+  }
+}
+
+export class AclAnthologyFetcher implements PaperSourceFetcher {
+  source = 'acl_anthology';
+  private baseUrl = process.env.OPENALEX_API_URL ?? 'https://api.openalex.org/works';
+  private timeoutMs = Number(process.env.ACL_TIMEOUT_MS ?? 15000);
+  private mailto = process.env.OPENALEX_MAILTO ?? '';
+
+  async fetchPapers(query: string, maxResults: number): Promise<PaperCandidate[]> {
+    const params = new URLSearchParams();
+    params.set('search', query);
+    params.set('filter', 'open_access.is_oa:true');
+    params.set('per_page', String(maxResults));
+    params.set('mailto', this.mailto);
+    const url = `${this.baseUrl}?${params.toString()}`;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'ResearchAssistant/1.0 (+https://research-assistant.local)',
+          'Accept': 'application/json',
+        },
+      });
+      if (!res.ok) {
+        throw new Error(`ACL Anthology (OpenAlex) request failed with ${res.status}`);
+      }
+      const json = await res.json();
+      const works = json.results ?? [];
+      return this.mapWorks(works);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  mapWorks(works: any[]): PaperCandidate[] {
+    const candidates: PaperCandidate[] = [];
+    for (const w of works) {
+      const landing = w.primary_location?.landing_page_url ?? '';
+      if (!landing.includes('aclanthology.org')) continue;
+      // Extract anthology id
+      const match = landing.match(/aclanthology\.org\/([^\/?#]+)/);
+      if (!match) continue;
+      const anthologyId = match[1];
+      const pdfUrl = `https://aclanthology.org/${anthologyId}.pdf`;
+      const authors = (w.authorships ?? []).map((a: any) => a.author?.display_name).filter(Boolean);
+      const candidate: PaperCandidate = {
+        external_id: anthologyId,
+        doi: w.doi ?? null,
+        title: w.title ?? '',
+        authors,
+        abstract: null,
+        published_at: w.publication_date ?? null,
+        pdf_url: pdfUrl,
+        landing_url: landing,
+      };
+      candidates.push(candidate);
+    }
+    return candidates;
+  }
+}
