@@ -1,14 +1,35 @@
 import { Hono } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
-import { getDb, createInterest, listInterests, deleteInterest, listPapers, createPaper, getInterestById, updateInterest, listIdeasForPaper, listAllIdeas } from '../db/index.js';
-import { ArxivFetcher, OpenAlexFetcher, AclAnthologyFetcher, MAX_PAPERS_PER_SOURCE } from './fetchers.js';
+import { getDb, createInterest, listInterests, deleteInterestWithRuns, listPapers, getInterestById, updateInterest, listIdeasForPaper, listAllIdeas, listRuns, type InterestUpdate } from '../db/index.js';
 import { extractPaperById } from './extraction.js';
 import { analyzePaperById } from './analysis.js';
+import { runPipelineForInterest, validateCronExpression, getNextRunTime, DEFAULT_SOURCES } from './pipeline.js';
+import { InterestScheduler } from './scheduler.js';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 
 const app = new Hono();
+
+const scheduler = new InterestScheduler({
+  run: async (interestId: number) => {
+    await runPipelineForInterest(getDb(), interestId, 'scheduled');
+  },
+});
+
+function interestScheduleResponse(interest: { cron_expression: string | null; schedule_enabled: number | null }) {
+  const enabled = Boolean(interest.schedule_enabled);
+  const nextRunAt = enabled ? getNextRunTime(interest.cron_expression ?? '', new Date()) : null;
+  return {
+    cron_expression: interest.cron_expression,
+    schedule_enabled: enabled,
+    next_run_at: nextRunAt ? nextRunAt.toISOString() : null,
+  };
+}
+
+function interestWithSchedule(interest: { id: number; name: string; query: string; created_at: string; sources_enabled?: string; cron_expression: string | null; schedule_enabled: number | null }) {
+  return { ...interest, ...interestScheduleResponse(interest) };
+}
 
 const InterestSchema = z.object({
   name: z.string().trim().min(1, 'Name is required'),
@@ -18,6 +39,8 @@ const InterestSchema = z.object({
     openalex: z.boolean().optional(),
     acl_anthology: z.boolean().optional(),
   }).optional(),
+  cron_expression: z.string().optional(),
+  schedule_enabled: z.boolean().optional(),
 });
 
 app.get('/api/health', (c) => {
@@ -27,7 +50,7 @@ app.get('/api/health', (c) => {
 app.get('/api/interests', (c) => {
   const db = getDb();
   const interests = listInterests(db);
-  return c.json(interests);
+  return c.json(interests.map(interestWithSchedule));
 });
 
 app.post('/api/interests', async (c) => {
@@ -36,16 +59,33 @@ app.post('/api/interests', async (c) => {
   if (!parsed.success) {
     return c.json({ errors: parsed.error.flatten() }, 400);
   }
+  const { sources, cron_expression, schedule_enabled, ...rest } = parsed.data;
+  // An invalid cron expression is rejected even when the schedule is
+  // disabled, so a bad saved expression can never be silently kept.
+  if (cron_expression !== undefined) {
+    const cronError = validateCronExpression(cron_expression);
+    if (cronError) {
+      return c.json({ error: cronError }, 400);
+    }
+  }
+  if (schedule_enabled && !cron_expression?.trim()) {
+    return c.json({ error: 'A cron expression is required when the schedule is enabled' }, 400);
+  }
   const db = getDb();
-  const { sources, ...rest } = parsed.data;
   let sourcesEnabled: string | undefined;
   if (sources) {
-    const defaultSources = { arxiv: true, openalex: true, acl_anthology: true };
-    const merged = { ...defaultSources, ...sources };
-    sourcesEnabled = JSON.stringify(merged);
+    sourcesEnabled = JSON.stringify({ ...DEFAULT_SOURCES, ...sources });
   }
   const interest = createInterest(db, { ...rest, sources_enabled: sourcesEnabled });
-  return c.json(interest, 201);
+  const updated = cron_expression !== undefined || schedule_enabled !== undefined
+    ? updateInterest(db, interest.id, {
+        ...(cron_expression !== undefined ? { cron_expression: cron_expression.trim() } : {}),
+        ...(schedule_enabled !== undefined ? { schedule_enabled: schedule_enabled ? 1 : 0 } : {}),
+      })
+    : undefined;
+  const row = updated ?? interest;
+  scheduler.syncJob({ id: row.id, cron_expression: row.cron_expression, schedule_enabled: row.schedule_enabled });
+  return c.json(interestWithSchedule(row), 201);
 });
 
 app.patch('/api/interests/:id', async (c) => {
@@ -58,19 +98,37 @@ app.patch('/api/interests/:id', async (c) => {
   if (!parsed.success) {
     return c.json({ errors: parsed.error.flatten() }, 400);
   }
+  const { sources, cron_expression, schedule_enabled, ...rest } = parsed.data;
   const db = getDb();
-  const { sources, ...rest } = parsed.data;
+  const current = getInterestById(db, id);
+  if (!current) return c.json({ error: 'Not found' }, 404);
+
+  if (cron_expression !== undefined) {
+    const cronError = validateCronExpression(cron_expression);
+    if (cronError) {
+      return c.json({ error: cronError }, 400);
+    }
+  }
+  if (schedule_enabled && !cron_expression?.trim() && !current.cron_expression) {
+    return c.json({ error: 'A cron expression is required when the schedule is enabled' }, 400);
+  }
+
   let sourcesEnabled: string | undefined;
   if (sources) {
-    const current = getInterestById(db, id);
-    if (!current) return c.json({ error: 'Not found' }, 404);
-    const currentSources = current.sources_enabled ? JSON.parse(current.sources_enabled) : { arxiv: true, openalex: true, acl_anthology: true };
-    const merged = { ...currentSources, ...sources };
-    sourcesEnabled = JSON.stringify(merged);
+    const currentSources = current.sources_enabled ? JSON.parse(current.sources_enabled) : { ...DEFAULT_SOURCES };
+    sourcesEnabled = JSON.stringify({ ...currentSources, ...sources });
   }
-  const updated = updateInterest(db, id, { ...rest, sources_enabled: sourcesEnabled });
+  const patch: InterestUpdate = { ...rest, ...(sourcesEnabled ? { sources_enabled: sourcesEnabled } : {}) };
+  if (cron_expression !== undefined) {
+    patch.cron_expression = cron_expression.trim();
+  }
+  if (schedule_enabled !== undefined) {
+    patch.schedule_enabled = schedule_enabled ? 1 : 0;
+  }
+  const updated = updateInterest(db, id, patch);
   if (!updated) return c.json({ error: 'Not found' }, 404);
-  return c.json(updated);
+  scheduler.syncJob(updated);
+  return c.json(interestWithSchedule(updated));
 });
 
 app.delete('/api/interests/:id', (c) => {
@@ -79,10 +137,11 @@ app.delete('/api/interests/:id', (c) => {
     return c.json({ error: 'Invalid id' }, 400);
   }
   const db = getDb();
-  const ok = deleteInterest(db, id);
+  const ok = deleteInterestWithRuns(db, id);
   if (!ok) {
     return c.json({ error: 'Not found' }, 404);
   }
+  scheduler.removeJob(id);
   return c.body(null, 204);
 });
 
@@ -133,6 +192,16 @@ app.get('/api/ideas', (c) => {
   return c.json(ideas);
 });
 
+app.get('/api/runs', (c) => {
+  const interestIdParam = c.req.query('interestId');
+  const interestId = interestIdParam ? Number(interestIdParam) : undefined;
+  if (interestIdParam && Number.isNaN(interestId!)) {
+    return c.json({ error: 'Invalid interestId' }, 400);
+  }
+  const db = getDb();
+  return c.json(listRuns(db, interestId));
+});
+
 app.post('/api/interests/:id/run', async (c) => {
   const id = Number(c.req.param('id'));
   if (Number.isNaN(id)) {
@@ -143,106 +212,20 @@ app.post('/api/interests/:id/run', async (c) => {
   if (!interest) {
     return c.json({ success: false, error: 'Interest not found' }, 404);
   }
-  const sourcesEnabledRaw = interest.sources_enabled ?? '{"arxiv":true,"openalex":true,"acl_anthology":true}';
-  let sourcesEnabled: { arxiv?: boolean; openalex?: boolean; acl_anthology?: boolean };
-  try {
-    sourcesEnabled = JSON.parse(sourcesEnabledRaw);
-  } catch {
-    sourcesEnabled = { arxiv: true, openalex: true, acl_anthology: true };
-  }
-  const enabledSources = Object.entries(sourcesEnabled)
-    .filter(([, v]) => v)
-    .map(([k]) => k as string);
-
-  const fetcherMap: Record<string, new () => { source: string; fetchPapers(query: string, maxResults: number): Promise<any[]> }> = {
-    arxiv: ArxivFetcher,
-    openalex: OpenAlexFetcher,
-    acl_anthology: AclAnthologyFetcher,
-  };
-
-  const fetchPromises = enabledSources.map(sourceKey => {
-    const FetcherClass = fetcherMap[sourceKey];
-    if (!FetcherClass) {
-      return Promise.resolve({ source: sourceKey, status: 'rejected' as const, reason: 'Unknown source' });
-    }
-    const fetcher = new FetcherClass();
-    return fetcher.fetchPapers(interest.query, MAX_PAPERS_PER_SOURCE)
-      .then(candidates => ({ source: sourceKey, status: 'fulfilled' as const, candidates }))
-      .catch(err => ({ source: sourceKey, status: 'rejected' as const, reason: err instanceof Error ? err.message : 'Unknown error' }));
-  });
-
-  const results = await Promise.all(fetchPromises);
-
-  const fetchedCounts: Record<string, number> = {};
-  const warnings: { source: string; error: string }[] = [];
-  const allCandidates: { source: string; candidate: any }[] = [];
-
-  for (const r of results) {
-    if (r.status === 'fulfilled') {
-      fetchedCounts[r.source] = r.candidates.length;
-      for (const cand of r.candidates) {
-        allCandidates.push({ source: r.source, candidate: cand });
-      }
-    } else {
-      fetchedCounts[r.source] = 0;
-      warnings.push({ source: r.source, error: r.reason });
-    }
-  }
-
-  // Deduplicate by DOI or normalized title
-  const normalizeTitle = (t: string) => t.toLowerCase().trim().replace(/\s+/g, ' ');
-  const seen = new Map<string, boolean>();
-  const unique: { source: string; candidate: any }[] = [];
-  for (const { source, candidate } of allCandidates) {
-    const key = candidate.doi ? `doi:${candidate.doi}` : `title:${normalizeTitle(candidate.title)}`;
-    if (seen.has(key)) continue;
-    seen.set(key, true);
-    unique.push({ source, candidate });
-  }
-
-  let storedCount = 0;
-  const insertStmt = db.prepare(`
-    INSERT OR IGNORE INTO papers (
-      interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-  `);
-
-  // Also check existing papers to avoid cross-source duplicates already in DB
-  const existingCheck = db.prepare(`SELECT doi, title FROM papers WHERE interest_id = ?`);
-  const existingRows = existingCheck.all(id) as { doi: string | null; title: string }[];
-  const existingKeys = new Set(existingRows.map(r => r.doi ? `doi:${r.doi}` : `title:${normalizeTitle(r.title)}`));
-  const finalUnique: { source: string; candidate: any }[] = [];
-  for (const item of unique) {
-    const key = item.candidate.doi ? `doi:${item.candidate.doi}` : `title:${normalizeTitle(item.candidate.title)}`;
-    if (existingKeys.has(key)) continue;
-    finalUnique.push(item);
-    existingKeys.add(key);
-  }
-
-  for (const { source, candidate } of finalUnique) {
-    const info = insertStmt.run(
-      id,
-      source,
-      candidate.external_id,
-      candidate.doi ?? null,
-      candidate.title,
-      JSON.stringify(candidate.authors),
-      candidate.abstract ?? null,
-      candidate.published_at ?? null,
-      candidate.pdf_url ?? null,
-      candidate.landing_url ?? null
-    );
-    if (info.changes > 0) storedCount++;
-  }
-
-  const success = warnings.length < enabledSources.length; // at least one succeeded
-  return c.json({
-    success,
-    interestId: id,
-    fetched: fetchedCounts,
-    stored: storedCount,
-    warnings,
-  });
+  const result = await runPipelineForInterest(db, id, 'manual');
+  const status = result.success ? 200 : 502;
+  return c.json(
+    {
+      success: result.success,
+      interestId: id,
+      stored: result.counts.papersFound,
+      extracted: result.counts.pdfsExtracted,
+      analyzed: result.counts.papersAnalyzed,
+      warnings: result.warnings,
+      ...(result.error ? { error: result.error } : {}),
+    },
+    status,
+  );
 });
 
 app.post('/api/papers/:id/extract', async (c) => {
@@ -282,11 +265,25 @@ if (isProd) {
 
 const port = Number(process.env.PORT ?? 3000);
 if (import.meta.main) {
+  // Restore scheduled jobs from SQLite so schedules survive a server restart.
+  const db = getDb();
+  for (const interest of listInterests(db)) {
+    if (interest.cron_expression && interest.schedule_enabled) {
+      scheduler.syncJob(interest);
+    }
+  }
+  scheduler.start();
   serve({
     fetch: app.fetch,
     port,
   });
   console.log(`Server listening on http://localhost:${port}`);
+  const shutdown = () => {
+    scheduler.stop();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 export { app };

@@ -6,6 +6,22 @@ type Interest = {
   query: string;
   created_at: string;
   sources_enabled?: string;
+  cron_expression?: string | null;
+  schedule_enabled?: number | null;
+  next_run_at?: string | null;
+};
+
+type Run = {
+  id: number;
+  interest_id: number;
+  trigger: 'scheduled' | 'manual';
+  status: 'running' | 'completed' | 'failed';
+  papers_found: number;
+  pdfs_extracted: number;
+  papers_analyzed: number;
+  error_summary: string | null;
+  started_at: string;
+  finished_at: string | null;
 };
 
 type Paper = {
@@ -56,14 +72,27 @@ export default function App() {
   const [selectedPaperId, setSelectedPaperId] = useState<number | null>(null);
   const [extracting, setExtracting] = useState<number | null>(null);
   const [analyzing, setAnalyzing] = useState<number | null>(null);
-  const [tab, setTab] = useState<'papers' | 'ideas'>('papers');
+  const [tab, setTab] = useState<'papers' | 'ideas' | 'runs'>('papers');
   const [ideas, setIdeas] = useState<IdeaWithPaper[]>([]);
   const [paperIdeas, setPaperIdeas] = useState<ResearchIdea[]>([]);
+  const [runs, setRuns] = useState<Run[]>([]);
+  const [cronExpr, setCronExpr] = useState('');
+  const [cronError, setCronError] = useState<string | null>(null);
+  const [savingSchedule, setSavingSchedule] = useState(false);
 
   const load = async () => {
     const res = await fetch('/api/interests');
     if (res.ok) {
       setInterests(await res.json());
+    }
+  };
+
+  const loadRuns = async (interestId: number) => {
+    const res = await fetch(`/api/runs?interestId=${interestId}`);
+    if (res.ok) {
+      setRuns(await res.json());
+    } else {
+      setRuns([]);
     }
   };
 
@@ -135,10 +164,48 @@ export default function App() {
     await loadPapers(id);
   };
 
-  const handleTab = async (next: 'papers' | 'ideas') => {
+  const handleTab = async (next: 'papers' | 'ideas' | 'runs') => {
     setTab(next);
     if (next === 'ideas') {
       await loadIdeas();
+    }
+    if (next === 'runs' && selectedId) {
+      await loadRuns(selectedId);
+    }
+  };
+
+  const openScheduleEditor = (interest: Interest) => {
+    setCronExpr(interest.cron_expression ?? '');
+    setCronError(null);
+  };
+
+  const saveSchedule = async (id: number, enabled: boolean, expression: string) => {
+    setSavingSchedule(true);
+    setCronError(null);
+    try {
+      const body: Record<string, unknown> = { schedule_enabled: enabled };
+      if (expression.trim()) {
+        body.cron_expression = expression.trim();
+      }
+      const res = await fetch(`/api/interests/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        const msg = data?.error ?? data?.errors?.fieldErrors?.cron_expression?.[0] ?? 'Invalid schedule';
+        setCronError(msg);
+        return;
+      }
+      await load();
+      if (selectedId === id) {
+        await loadRuns(id);
+      }
+    } catch {
+      setCronError('Network error');
+    } finally {
+      setSavingSchedule(false);
     }
   };
 
@@ -209,19 +276,59 @@ export default function App() {
         <button type="submit" disabled={loading}>Add</button>
         {error && <div style={{ color: 'red' }}>{error}</div>}
       </form>
-      <ul>
+      <ul style={{ listStyle: 'none', padding: 0 }}>
         {interests.map((i) => {
           const src = i.sources_enabled ? JSON.parse(i.sources_enabled) : { arxiv: true, openalex: true, acl_anthology: true };
           const srcList = [src.arxiv ? 'arxiv' : null, src.openalex ? 'openalex' : null, src.acl_anthology ? 'acl_anthology' : null].filter(Boolean).join(', ');
+          const enabled = Boolean(i.schedule_enabled);
           return (
-          <li key={i.id} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem', alignItems: 'center' }}>
-            <div>
-              <strong onClick={() => handleSelect(i.id)} style={{ cursor: 'pointer' }}>{i.name}</strong> — <em>{i.query}</em>
-              <div style={{ fontSize: '0.85rem', color: '#666' }}>Sources: {srcList || 'none'}</div>
+          <li key={i.id} style={{ marginBottom: '0.5rem', borderBottom: '1px solid #eee', paddingBottom: '0.5rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <strong onClick={() => handleSelect(i.id)} style={{ cursor: 'pointer' }}>{i.name}</strong> — <em>{i.query}</em>
+                <div style={{ fontSize: '0.85rem', color: '#666' }}>Sources: {srcList || 'none'}</div>
+              </div>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <button onClick={() => handleRun(i.id)} disabled={running && selectedId === i.id}>Run Search</button>
+                <button onClick={() => handleDelete(i.id)}>Delete</button>
+              </div>
             </div>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
-              <button onClick={() => handleRun(i.id)} disabled={running && selectedId === i.id}>Run Search</button>
-              <button onClick={() => handleDelete(i.id)}>Delete</button>
+            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', marginTop: '0.5rem', flexWrap: 'wrap' }}>
+              <label style={{ fontSize: '0.9rem' }}>
+                <input
+                  type="checkbox"
+                  checked={enabled}
+                  onChange={(e) => saveSchedule(i.id, e.target.checked, cronExpr || i.cron_expression || '')}
+                  disabled={savingSchedule}
+                />{' '}
+                Run on schedule
+              </label>
+              <input
+                style={{ width: 170, fontSize: '0.9rem' }}
+                placeholder="cron, e.g. 0 9 * * *"
+                value={cronExpr}
+                onFocus={() => openScheduleEditor(i)}
+                onChange={(e) => { setCronExpr(e.target.value); setCronError(null); }}
+                onBlur={() => {
+                  if (cronExpr !== (i.cron_expression ?? '') && cronExpr.trim()) {
+                    saveSchedule(i.id, enabled, cronExpr);
+                  }
+                }}
+                disabled={savingSchedule}
+              />
+              <button
+                onClick={() => saveSchedule(i.id, enabled, cronExpr)}
+                disabled={savingSchedule}
+                style={{ fontSize: '0.85rem' }}
+              >
+                {savingSchedule ? 'Saving...' : 'Save schedule'}
+              </button>
+              {cronError && <span style={{ color: 'red', fontSize: '0.85rem' }}>{cronError}</span>}
+              <span style={{ fontSize: '0.85rem', color: '#555' }}>
+                {i.cron_expression
+                  ? `Next run: ${enabled && i.next_run_at ? new Date(i.next_run_at).toLocaleString() : '—'}`
+                  : 'No schedule configured'}
+              </span>
             </div>
           </li>
           );
@@ -244,6 +351,12 @@ export default function App() {
               style={{ fontWeight: tab === 'ideas' ? 'bold' : 'normal' }}
             >
               Ideas
+            </button>
+            <button
+              onClick={() => handleTab('runs')}
+              style={{ fontWeight: tab === 'runs' ? 'bold' : 'normal' }}
+            >
+              Runs
             </button>
           </div>
           {tab === 'papers' ? (
@@ -361,6 +474,40 @@ export default function App() {
                 );
               })()}
             </>
+          ) : tab === 'runs' ? (
+            <div>
+              {runs.length === 0 && <div>No runs yet. Run a search or wait for a scheduled run.</div>}
+              {runs.length > 0 && (
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid #ddd', textAlign: 'left' }}>
+                      <th style={{ padding: '0.25rem' }}>Started</th>
+                      <th style={{ padding: '0.25rem' }}>Trigger</th>
+                      <th style={{ padding: '0.25rem' }}>Status</th>
+                      <th style={{ padding: '0.25rem' }}>Papers</th>
+                      <th style={{ padding: '0.25rem' }}>PDFs</th>
+                      <th style={{ padding: '0.25rem' }}>Analyzed</th>
+                      <th style={{ padding: '0.25rem' }}>Errors</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {runs.map(r => (
+                      <tr key={r.id} style={{ borderBottom: '1px solid #eee' }}>
+                        <td style={{ padding: '0.25rem', whiteSpace: 'nowrap' }}>{new Date(r.started_at + 'Z').toLocaleString()}</td>
+                        <td style={{ padding: '0.25rem' }}>{r.trigger}</td>
+                        <td style={{ padding: '0.25rem', color: r.status === 'failed' ? '#c0392b' : r.status === 'running' ? '#b07d1e' : '#2c7a2c' }}>{r.status}</td>
+                        <td style={{ padding: '0.25rem' }}>{r.papers_found}</td>
+                        <td style={{ padding: '0.25rem' }}>{r.pdfs_extracted}</td>
+                        <td style={{ padding: '0.25rem' }}>{r.papers_analyzed}</td>
+                        <td style={{ padding: '0.25rem', maxWidth: '280px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={r.error_summary ?? undefined}>
+                          {r.error_summary ?? '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
           ) : (
             <div>
               {ideas.length === 0 && <div>No follow-up ideas yet. Analyze a paper to generate some.</div>}
