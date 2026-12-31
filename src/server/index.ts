@@ -1,9 +1,10 @@
 import { Hono } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
-import { getDb, createInterest, listInterests, deleteInterest, listPapers, createPaper, getInterestById } from '../db/index.js';
+import { getDb, createInterest, listInterests, deleteInterest, listPapers, createPaper, getInterestById, listIdeasForPaper, listAllIdeas } from '../db/index.js';
 import { ArxivFetcher, MAX_PAPERS_PER_SOURCE } from './fetchers.js';
 import { extractPaperById } from './extraction.js';
+import { analyzePaperById } from './analysis.js';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 
@@ -72,8 +73,27 @@ app.get('/api/papers', (c) => {
     word_count: p.word_count ?? null,
     extracted_text: p.extracted_text ?? null,
     extraction_error: p.extraction_error ?? null,
+    analysis_status: p.analysis_status ?? null,
+    summary: p.summary ?? null,
+    analysis_error: p.analysis_error ?? null,
   }));
   return c.json(out);
+});
+
+app.get('/api/papers/:id/ideas', (c) => {
+  const id = Number(c.req.param('id'));
+  if (Number.isNaN(id)) {
+    return c.json({ error: 'Invalid id' }, 400);
+  }
+  const db = getDb();
+  const ideas = listIdeasForPaper(db, id);
+  return c.json(ideas);
+});
+
+app.get('/api/ideas', (c) => {
+  const db = getDb();
+  const ideas = listAllIdeas(db);
+  return c.json(ideas);
 });
 
 app.post('/api/interests/:id/run', async (c) => {
@@ -124,6 +144,15 @@ app.post('/api/papers/:id/extract', async (c) => {
   }
   const result = await extractPaperById(id);
   return c.json({ success: result.success, paperId: id, pageCount: result.pageCount ?? null, wordCount: result.wordCount ?? null, error: result.error ?? null });
+});
+
+app.post('/api/papers/:id/analyze', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (Number.isNaN(id)) {
+    return c.json({ success: false, error: 'Invalid id' }, 400);
+  }
+  const result = await analyzePaperById(id);
+  return c.json({ success: result.kind === 'analyzed', paperId: id, ideaCount: result.kind === 'analyzed' ? result.ideaCount : null, error: result.kind === 'failed' ? result.error : null });
 });
 
 // Serve React build in production

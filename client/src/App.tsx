@@ -22,6 +22,23 @@ type Paper = {
   word_count: number | null;
   extracted_text: string | null;
   extraction_error: string | null;
+  analysis_status: string | null;
+  summary: string | null;
+  analysis_error: string | null;
+};
+
+type ResearchIdea = {
+  id: number;
+  paper_id: number;
+  title: string;
+  gap_description: string;
+  proposed_followup: string;
+  created_at: string;
+};
+
+type IdeaWithPaper = ResearchIdea & {
+  paper_title: string;
+  pdf_url: string | null;
 };
 
 export default function App() {
@@ -36,6 +53,10 @@ export default function App() {
   const [running, setRunning] = useState(false);
   const [selectedPaperId, setSelectedPaperId] = useState<number | null>(null);
   const [extracting, setExtracting] = useState<number | null>(null);
+  const [analyzing, setAnalyzing] = useState<number | null>(null);
+  const [tab, setTab] = useState<'papers' | 'ideas'>('papers');
+  const [ideas, setIdeas] = useState<IdeaWithPaper[]>([]);
+  const [paperIdeas, setPaperIdeas] = useState<ResearchIdea[]>([]);
 
   const load = async () => {
     const res = await fetch('/api/interests');
@@ -51,8 +72,25 @@ export default function App() {
     }
   };
 
+  const loadIdeas = async () => {
+    const res = await fetch('/api/ideas');
+    if (res.ok) {
+      setIdeas(await res.json());
+    }
+  };
+
+  const loadPaperIdeas = async (paperId: number) => {
+    const res = await fetch(`/api/papers/${paperId}/ideas`);
+    if (res.ok) {
+      setPaperIdeas(await res.json());
+    } else {
+      setPaperIdeas([]);
+    }
+  };
+
   useEffect(() => {
     load();
+    loadIdeas();
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -90,7 +128,15 @@ export default function App() {
   const handleSelect = async (id: number) => {
     setSelectedId(id);
     setRunError(null);
+    setTab('papers');
     await loadPapers(id);
+  };
+
+  const handleTab = async (next: 'papers' | 'ideas') => {
+    setTab(next);
+    if (next === 'ideas') {
+      await loadIdeas();
+    }
   };
 
   const handleRun = async (id: number) => {
@@ -114,14 +160,31 @@ export default function App() {
   const handleRetryExtraction = async (paperId: number) => {
     setExtracting(paperId);
     try {
-      const res = await fetch(`/api/papers/${paperId}/extract`, { method: 'POST' });
-      const data = await res.json();
+      await fetch(`/api/papers/${paperId}/extract`, { method: 'POST' });
       if (selectedId) {
         await loadPapers(selectedId);
       }
     } catch {}
     finally {
       setExtracting(null);
+    }
+  };
+
+  const handleAnalyze = async (paperId: number) => {
+    setAnalyzing(paperId);
+    try {
+      const res = await fetch(`/api/papers/${paperId}/analyze`, { method: 'POST' });
+      await res.json().catch(() => null);
+      if (selectedId) {
+        await loadPapers(selectedId);
+      }
+      if (selectedPaperId === paperId) {
+        await loadPaperIdeas(paperId);
+      }
+      await loadIdeas();
+    } catch {}
+    finally {
+      setAnalyzing(null);
     }
   };
 
@@ -152,63 +215,157 @@ export default function App() {
           <h2>Papers</h2>
           {runError && <div style={{ color: 'red', marginBottom: '0.5rem' }}>{runError}</div>}
           {running && <div>Running search...</div>}
-          <ul>
-            {papers.filter(p => p.interest_id === selectedId).map(p => (
-              <li key={p.id} style={{ marginBottom: '0.75rem' }}>
-                <div><strong style={{ cursor: 'pointer', textDecoration: 'underline' }} onClick={() => setSelectedPaperId(p.id)}>{p.title}</strong></div>
-                <div style={{ fontSize: '0.9rem', color: '#555' }}>{p.authors.join(', ')}</div>
-                <div style={{ fontSize: '0.85rem' }}>
-                  {p.pdf_url && <a href={p.pdf_url} target="_blank" rel="noopener noreferrer">PDF</a>}
-                  {p.landing_url && p.pdf_url && ' | '}
-                  {p.landing_url && <a href={p.landing_url} target="_blank" rel="noopener noreferrer">Landing</a>}
+          <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.75rem' }}>
+            <button
+              onClick={() => handleTab('papers')}
+              style={{ fontWeight: tab === 'papers' ? 'bold' : 'normal' }}
+            >
+              Papers
+            </button>
+            <button
+              onClick={() => handleTab('ideas')}
+              style={{ fontWeight: tab === 'ideas' ? 'bold' : 'normal' }}
+            >
+              Ideas
+            </button>
+          </div>
+          {tab === 'papers' ? (
+            <>
+              <ul>
+                {papers.filter(p => p.interest_id === selectedId).map(p => (
+                  <li key={p.id} style={{ marginBottom: '0.75rem' }}>
+                    <div><strong style={{ cursor: 'pointer', textDecoration: 'underline' }} onClick={() => {
+                      setSelectedPaperId(p.id);
+                      loadPaperIdeas(p.id);
+                    }}>{p.title}</strong></div>
+                    <div style={{ fontSize: '0.9rem', color: '#555' }}>{p.authors.join(', ')}</div>
+                    <div style={{ fontSize: '0.85rem' }}>
+                      {p.pdf_url && <a href={p.pdf_url} target="_blank" rel="noopener noreferrer">PDF</a>}
+                      {p.landing_url && p.pdf_url && ' | '}
+                      {p.landing_url && <a href={p.landing_url} target="_blank" rel="noopener noreferrer">Landing</a>}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+              {papers.filter(p => p.interest_id === selectedId).length === 0 && <div>No papers yet.</div>}
+              {selectedPaperId && (() => {
+                const p = papers.find(pp => pp.id === selectedPaperId);
+                if (!p) return null;
+                return (
+                  <div style={{ marginTop: '1.5rem', border: '1px solid #ddd', padding: '1rem', borderRadius: '6px' }}>
+                    <h3 style={{ marginTop: 0 }}>{p.title}</h3>
+                    <div style={{ fontSize: '0.9rem', color: '#555', marginBottom: '0.5rem' }}>{p.authors.join(', ')}</div>
+                    <div style={{ marginBottom: '0.5rem' }}>
+                      Status: <strong>{p.extraction_status ?? 'pending'}</strong>
+                      {p.page_count !== null && <> | Pages: {p.page_count}</>}
+                      {p.word_count !== null && <> | Words: {p.word_count}</>}
+                    </div>
+                    {p.extraction_error && <div style={{ color: 'red', marginBottom: '0.5rem' }}>Extraction error: {p.extraction_error}</div>}
+                    <div style={{ marginBottom: '0.5rem' }}>
+                      {p.extraction_status === 'failed' && (
+                        <button onClick={() => handleRetryExtraction(p.id)} disabled={extracting === p.id}>
+                          {extracting === p.id ? 'Retrying...' : 'Retry Extraction'}
+                        </button>
+                      )}
+                      {p.extraction_status === 'extracted' && p.extracted_text && (
+                        <details>
+                          <summary>Extracted text preview</summary>
+                          <pre style={{ whiteSpace: 'pre-wrap', maxHeight: '300px', overflow: 'auto', background: '#f7f7f7', padding: '0.5rem', borderRadius: '4px' }}>
+                            {p.extracted_text.slice(0, 2000)}
+                          </pre>
+                        </details>
+                      )}
+                      {p.extraction_status === 'pending' && <div>Extraction pending...</div>}
+                      {p.extraction_status === null && (
+                        <button onClick={() => handleRetryExtraction(p.id)} disabled={extracting === p.id}>
+                          {extracting === p.id ? 'Extracting...' : 'Extract PDF'}
+                        </button>
+                      )}
+                    </div>
+
+                    <div style={{ borderTop: '1px solid #eee', paddingTop: '0.75rem', marginTop: '0.5rem' }}>
+                      <div style={{ marginBottom: '0.5rem' }}>
+                        Analysis: <strong>{p.analysis_status ?? 'pending'}</strong>
+                      </div>
+                      {p.analysis_status === 'failed' && p.analysis_error && (
+                        <div style={{ color: 'red', background: '#fff0f0', border: '1px solid #f5c2c2', padding: '0.5rem', borderRadius: '4px', marginBottom: '0.5rem' }}>
+                          {p.analysis_error}
+                        </div>
+                      )}
+                      {(p.analysis_status === null || p.analysis_status === 'pending' || p.analysis_status === 'failed' || p.analysis_status === 'analyzed') && (
+                        <button
+                          onClick={() => handleAnalyze(p.id)}
+                          disabled={analyzing === p.id || p.extraction_status !== 'extracted'}
+                          title={p.extraction_status !== 'extracted' ? 'Extract the PDF before analyzing' : undefined}
+                        >
+                          {analyzing === p.id
+                            ? 'Analyzing...'
+                            : p.analysis_status === 'analyzed'
+                              ? 'Re-analyze'
+                              : p.analysis_status === 'failed'
+                                ? 'Retry Analysis'
+                                : 'Analyze'}
+                        </button>
+                      )}
+                      {p.analysis_status === 'analyzed' && p.summary && (
+                        <div style={{ marginTop: '0.75rem' }}>
+                          <h4 style={{ marginBottom: '0.25rem' }}>Summary</h4>
+                          <p style={{ whiteSpace: 'pre-wrap', margin: '0 0 0.5rem 0' }}>{p.summary}</p>
+                          <h4 style={{ marginBottom: '0.25rem' }}>Follow-up research gaps</h4>
+                          {paperIdeas.length === 0 ? (
+                            <div style={{ color: '#777' }}>No ideas stored.</div>
+                          ) : (
+                            <ul style={{ margin: 0, paddingLeft: '1.25rem' }}>
+                              {paperIdeas.map(idea => (
+                                <li key={idea.id} style={{ marginBottom: '0.5rem' }}>
+                                  <strong>{idea.title}</strong>
+                                  <div style={{ fontSize: '0.9rem' }}>
+                                    <div><em>Gap:</em> {idea.gap_description}</div>
+                                    <div><em>Follow-up angle:</em> {idea.proposed_followup}</div>
+                                    {p.pdf_url && (
+                                      <a href={p.pdf_url} target="_blank" rel="noopener noreferrer">View source PDF</a>
+                                    )}
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div style={{ fontSize: '0.85rem', marginTop: '0.5rem' }}>
+                      {p.pdf_url && <a href={p.pdf_url} target="_blank" rel="noopener noreferrer">PDF</a>}
+                      {p.landing_url && p.pdf_url && ' | '}
+                      {p.landing_url && <a href={p.landing_url} target="_blank" rel="noopener noreferrer">Landing</a>}
+                    </div>
+                    <button style={{ marginTop: '0.5rem' }} onClick={() => setSelectedPaperId(null)}>Close</button>
+                  </div>
+                );
+              })()}
+            </>
+          ) : (
+            <div>
+              {ideas.length === 0 && <div>No follow-up ideas yet. Analyze a paper to generate some.</div>}
+              {ideas.map(idea => (
+                <div key={idea.id} style={{ marginBottom: '0.75rem', border: '1px solid #ddd', borderRadius: '6px', padding: '0.75rem' }}>
+                  <strong>{idea.title}</strong>
+                  <div style={{ fontSize: '0.85rem', color: '#555' }}>from: {idea.paper_title}</div>
+                  <div style={{ fontSize: '0.9rem' }}>
+                    <div><em>Gap:</em> {idea.gap_description}</div>
+                    <div><em>Follow-up angle:</em> {idea.proposed_followup}</div>
+                  </div>
+                  <div style={{ fontSize: '0.85rem' }}>
+                    {idea.pdf_url ? (
+                      <a href={idea.pdf_url} target="_blank" rel="noopener noreferrer">Source PDF</a>
+                    ) : (
+                      <span>No source PDF</span>
+                    )}
+                  </div>
                 </div>
-              </li>
-            ))}
-          </ul>
-          {papers.filter(p => p.interest_id === selectedId).length === 0 && <div>No papers yet.</div>}
-          {selectedPaperId && (() => {
-            const p = papers.find(pp => pp.id === selectedPaperId);
-            if (!p) return null;
-            return (
-              <div style={{ marginTop: '1.5rem', border: '1px solid #ddd', padding: '1rem', borderRadius: '6px' }}>
-                <h3 style={{ marginTop: 0 }}>{p.title}</h3>
-                <div style={{ fontSize: '0.9rem', color: '#555', marginBottom: '0.5rem' }}>{p.authors.join(', ')}</div>
-                <div style={{ marginBottom: '0.5rem' }}>
-                  Status: <strong>{p.extraction_status ?? 'pending'}</strong>
-                  {p.page_count !== null && <> | Pages: {p.page_count}</>}
-                  {p.word_count !== null && <> | Words: {p.word_count}</>}
-                </div>
-                {p.extraction_error && <div style={{ color: 'red', marginBottom: '0.5rem' }}>Error: {p.extraction_error}</div>}
-                <div style={{ marginBottom: '0.5rem' }}>
-                  {p.extraction_status === 'failed' && (
-                    <button onClick={() => handleRetryExtraction(p.id)} disabled={extracting === p.id}>
-                      {extracting === p.id ? 'Retrying...' : 'Retry Extraction'}
-                    </button>
-                  )}
-                  {p.extraction_status === 'extracted' && p.extracted_text && (
-                    <details>
-                      <summary>Extracted text preview</summary>
-                      <pre style={{ whiteSpace: 'pre-wrap', maxHeight: '300px', overflow: 'auto', background: '#f7f7f7', padding: '0.5rem', borderRadius: '4px' }}>
-                        {p.extracted_text.slice(0, 2000)}
-                      </pre>
-                    </details>
-                  )}
-                  {p.extraction_status === 'pending' && <div>Extraction pending...</div>}
-                  {p.extraction_status === null && (
-                    <button onClick={() => handleRetryExtraction(p.id)} disabled={extracting === p.id}>
-                      {extracting === p.id ? 'Extracting...' : 'Extract PDF'}
-                    </button>
-                  )}
-                </div>
-                <div style={{ fontSize: '0.85rem' }}>
-                  {p.pdf_url && <a href={p.pdf_url} target="_blank" rel="noopener noreferrer">PDF</a>}
-                  {p.landing_url && p.pdf_url && ' | '}
-                  {p.landing_url && <a href={p.landing_url} target="_blank" rel="noopener noreferrer">Landing</a>}
-                </div>
-                <button style={{ marginTop: '0.5rem' }} onClick={() => setSelectedPaperId(null)}>Close</button>
-              </div>
-            );
-          })()}
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>
