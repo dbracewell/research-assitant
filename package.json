@@ -15,7 +15,7 @@
     "lint": "eslint ."
   },
   "dependencies": {
-    "@hono/node-server": "^1.13.0",
+    "@hono/node-server": "^2.1.6",
     "better-sqlite3": "^13.2.0",
     "croner": "^9.1.0",
     "hono": "^4.5.0",
