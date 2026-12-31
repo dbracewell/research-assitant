@@ -1,6 +1,6 @@
 import { Cron } from 'croner';
 import type Database from 'better-sqlite3';
-import { ArxivFetcher, OpenAlexFetcher, AclAnthologyFetcher, MAX_PAPERS_PER_SOURCE, type PaperSourceFetcher } from './fetchers.js';
+import { ArxivFetcher, OpenAlexFetcher, AclAnthologyFetcher, MAX_PAPERS_PER_SOURCE, DEFAULT_RECENCY_MONTHS, filterByRecency, type PaperSourceFetcher } from './fetchers.js';
 import { extractPaperById } from './extraction.js';
 import { analyzePaperById } from './analysis.js';
 import { getInterestById, listPapers, createRun, finishRun, type RunStatus } from '../db/index.js';
@@ -12,6 +12,11 @@ const FETCHER_CLASSES: Record<string, new () => PaperSourceFetcher> = {
 };
 
 export const DEFAULT_SOURCES = { arxiv: true, openalex: true, acl_anthology: true };
+
+// Override the recency window (in months) applied to search results; 0 keeps
+// every result. Sources ask their APIs for recent results, and the pipeline
+// drops anything older than the window so the list stays current.
+export const RECENCY_MONTHS = Number(process.env.RECENCY_MONTHS ?? DEFAULT_RECENCY_MONTHS);
 
 export type RunCounts = {
   papersFound: number;
@@ -101,7 +106,7 @@ export async function runPipelineForInterest(
       return Promise.resolve({ source: sourceKey, status: 'rejected' as const, reason: 'Unknown source' });
     }
     const fetcher = new FetcherClass();
-    return fetcher.fetchPapers(interest.query, MAX_PAPERS_PER_SOURCE)
+    return fetcher.fetchPapers(interest.query, MAX_PAPERS_PER_SOURCE, RECENCY_MONTHS)
       .then(candidates => ({ source: sourceKey, status: 'fulfilled' as const, candidates }))
       .catch(err => ({ source: sourceKey, status: 'rejected' as const, reason: err instanceof Error ? err.message : 'Unknown error' }));
   });
@@ -112,7 +117,7 @@ export async function runPipelineForInterest(
   const allCandidates: { source: string; candidate: PaperCandidateLike }[] = [];
   for (const r of results) {
     if (r.status === 'fulfilled') {
-      for (const cand of r.candidates) {
+      for (const cand of filterByRecency(r.candidates, RECENCY_MONTHS)) {
         allCandidates.push({ source: r.source, candidate: cand });
       }
     } else {

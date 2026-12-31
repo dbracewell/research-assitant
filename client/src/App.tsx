@@ -570,7 +570,10 @@ export default function App() {
                           setSelectedPaperId(p.id);
                           loadPaperIdeas(p.id);
                         }}>{p.title}</strong>
-                        <div style={{ fontSize: '0.9rem', color: '#555' }}>{p.authors.join(', ')}</div>
+                        <div style={{ fontSize: '0.9rem', color: '#555' }}>
+                          {p.authors.join(', ')}
+                          {p.published_at && <> · Published {p.published_at.slice(0, 10)}</>}
+                        </div>
                         <div style={{ fontSize: '0.85rem' }}>
                           {p.pdf_url && <a href={p.pdf_url} target="_blank" rel="noopener noreferrer">PDF</a>}
                           {p.landing_url && p.pdf_url && ' | '}
