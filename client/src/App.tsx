@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'react';
 
+const NOTE_MAX_LENGTH = 500;
+
+const triageButtonStyle: React.CSSProperties = {
+  fontSize: '0.8rem',
+  padding: '0.15rem 0.5rem',
+  borderRadius: '4px',
+};
+
 type Interest = {
   id: number;
   name: string;
@@ -42,6 +50,8 @@ type Paper = {
   analysis_status: string | null;
   summary: string | null;
   analysis_error: string | null;
+  dismissed: number;
+  note: string | null;
 };
 
 type ResearchIdea = {
@@ -51,12 +61,81 @@ type ResearchIdea = {
   gap_description: string;
   proposed_followup: string;
   created_at: string;
+  starred: number;
+  note: string | null;
 };
 
 type IdeaWithPaper = ResearchIdea & {
   paper_title: string;
   pdf_url: string | null;
 };
+
+type NoteEditorProps = {
+  initialNote: string;
+  onSave: (value: string) => void;
+  saving: boolean;
+  saved: boolean;
+};
+
+function NoteEditor({ initialNote, onSave, saving, saved }: NoteEditorProps) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(initialNote);
+  const dirty = editing && value !== initialNote;
+
+  return (
+    <div style={{ marginTop: '0.5rem' }}>
+      {editing ? (
+        <div style={{ display: 'grid', gap: '0.4rem' }}>
+          <textarea
+            value={value}
+            onChange={(e) => setValue(e.target.value.slice(0, NOTE_MAX_LENGTH))}
+            maxLength={NOTE_MAX_LENGTH}
+            placeholder="Short personal note (max 500 characters)"
+            rows={2}
+            style={{ width: '100%', fontSize: '0.85rem', fontFamily: 'inherit' }}
+          />
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+            <button
+              onClick={() => {
+                setEditing(false);
+                if (value !== initialNote) {
+                  onSave(value);
+                } else {
+                  setValue(initialNote);
+                }
+              }}
+              disabled={saving || !dirty}
+              style={triageButtonStyle}
+            >
+              {saving ? 'Saving...' : 'Save note'}
+            </button>
+            <button
+              onClick={() => {
+                setValue(initialNote);
+                setEditing(false);
+              }}
+              disabled={saving}
+              style={triageButtonStyle}
+            >
+              Cancel
+            </button>
+            <span style={{ fontSize: '0.75rem', color: '#888' }}>{value.length}/{NOTE_MAX_LENGTH}</span>
+          </div>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+          {initialNote ? (
+            <span style={{ fontSize: '0.85rem', color: '#555', flex: 1 }}>Note: {initialNote}</span>
+          ) : null}
+          <button onClick={() => setEditing(true)} style={triageButtonStyle} title="Edit note">
+            {initialNote ? 'Edit note' : 'Add note'}
+          </button>
+          {saved && !editing && <span style={{ color: 'green', fontSize: '0.8rem' }}>Saved</span>}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function App() {
   const [interests, setInterests] = useState<Interest[]>([]);
@@ -79,6 +158,11 @@ export default function App() {
   const [cronExpr, setCronExpr] = useState('');
   const [cronError, setCronError] = useState<string | null>(null);
   const [savingSchedule, setSavingSchedule] = useState(false);
+  const [ideasStarredOnly, setIdeasStarredOnly] = useState(false);
+  const [showDismissed, setShowDismissed] = useState(false);
+  const [triageError, setTriageError] = useState<string | null>(null);
+  const [savingTriageId, setSavingTriageId] = useState<string | null>(null);
+  const [noteSavedId, setNoteSavedId] = useState<string | null>(null);
 
   const load = async () => {
     const res = await fetch('/api/interests');
@@ -96,17 +180,21 @@ export default function App() {
     }
   };
 
-  const loadPapers = async (interestId: number) => {
-    const res = await fetch(`/api/papers?interestId=${interestId}`);
+  const loadPapers = async (interestId: number, includeDismissed = false) => {
+    const suffix = includeDismissed ? '&includeDismissed=true' : '';
+    const res = await fetch(`/api/papers?interestId=${interestId}${suffix}`);
     if (res.ok) {
       setPapers(await res.json());
     }
   };
 
-  const loadIdeas = async () => {
-    const res = await fetch('/api/ideas');
+  const loadIdeas = async (starredOnly = false) => {
+    const suffix = starredOnly ? '?starredOnly=true' : '';
+    const res = await fetch(`/api/ideas${suffix}`);
     if (res.ok) {
       setIdeas(await res.json());
+    } else {
+      setIdeas([]);
     }
   };
 
@@ -161,16 +249,99 @@ export default function App() {
     setSelectedId(id);
     setRunError(null);
     setTab('papers');
-    await loadPapers(id);
+    await loadPapers(id, showDismissed);
   };
 
   const handleTab = async (next: 'papers' | 'ideas' | 'runs') => {
     setTab(next);
+    setTriageError(null);
     if (next === 'ideas') {
-      await loadIdeas();
+      await loadIdeas(ideasStarredOnly);
     }
     if (next === 'runs' && selectedId) {
       await loadRuns(selectedId);
+    }
+  };
+
+  const toggleDismissed = async (paper: Paper) => {
+    const next = paper.dismissed === 1 ? false : true;
+    setSavingTriageId(`paper-${paper.id}`);
+    setTriageError(null);
+    try {
+      const res = await fetch(`/api/papers/${paper.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dismissed: next }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setTriageError(data?.error ?? 'Update failed');
+        return;
+      }
+      await loadPapers(paper.interest_id, showDismissed);
+    } catch {
+      setTriageError('Network error');
+    } finally {
+      setSavingTriageId(null);
+    }
+  };
+
+  const toggleStarred = async (idea: IdeaWithPaper) => {
+    const next = idea.starred === 1 ? false : true;
+    setSavingTriageId(`idea-${idea.id}`);
+    setTriageError(null);
+    try {
+      const res = await fetch(`/api/ideas/${idea.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ starred: next }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setTriageError(data?.error ?? 'Update failed');
+        return;
+      }
+      await loadIdeas(ideasStarredOnly);
+    } catch {
+      setTriageError('Network error');
+    } finally {
+      setSavingTriageId(null);
+    }
+  };
+
+  const saveNote = async (kind: 'paper' | 'idea', id: number, current: string | null) => {
+    const target = `${kind}-${id}`;
+    setSavingTriageId(target);
+    setTriageError(null);
+    try {
+      const res = await fetch(`/api/${kind}s/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: current ?? '' }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data?.errors?.fieldErrors?.note) {
+          setTriageError(data.errors.fieldErrors.note.join(', '));
+        } else {
+          setTriageError(data?.error ?? 'Update failed');
+        }
+        return;
+      }
+      if (kind === 'paper') {
+        await loadPapers(selectedId, showDismissed);
+        if (selectedPaperId === id) {
+          await loadPaperIdeas(id);
+        }
+      } else {
+        await loadIdeas(ideasStarredOnly);
+      }
+      setNoteSavedId(target);
+      setTimeout(() => setNoteSavedId((v) => (v === target ? null : v)), 2000);
+    } catch {
+      setTriageError('Network error');
+    } finally {
+      setSavingTriageId(null);
     }
   };
 
@@ -361,18 +532,52 @@ export default function App() {
           </div>
           {tab === 'papers' ? (
             <>
+              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginBottom: '0.75rem' }}>
+                <label style={{ fontSize: '0.9rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={showDismissed}
+                    onChange={(e) => {
+                      setShowDismissed(e.target.checked);
+                      if (selectedId) {
+                        loadPapers(selectedId, e.target.checked);
+                      }
+                    }}
+                  />{' '}
+                  Show dismissed
+                </label>
+                {triageError && <span style={{ color: 'red', fontSize: '0.85rem' }}>{triageError}</span>}
+              </div>
               <ul>
                 {papers.filter(p => p.interest_id === selectedId).map(p => (
-                  <li key={p.id} style={{ marginBottom: '0.75rem' }}>
-                    <div><strong style={{ cursor: 'pointer', textDecoration: 'underline' }} onClick={() => {
-                      setSelectedPaperId(p.id);
-                      loadPaperIdeas(p.id);
-                    }}>{p.title}</strong></div>
-                    <div style={{ fontSize: '0.9rem', color: '#555' }}>{p.authors.join(', ')}</div>
-                    <div style={{ fontSize: '0.85rem' }}>
-                      {p.pdf_url && <a href={p.pdf_url} target="_blank" rel="noopener noreferrer">PDF</a>}
-                      {p.landing_url && p.pdf_url && ' | '}
-                      {p.landing_url && <a href={p.landing_url} target="_blank" rel="noopener noreferrer">Landing</a>}
+                  <li key={p.id} style={{ marginBottom: '0.75rem', opacity: p.dismissed === 1 ? 0.6 : 1 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <strong style={{ cursor: 'pointer', textDecoration: 'underline' }} onClick={() => {
+                          setSelectedPaperId(p.id);
+                          loadPaperIdeas(p.id);
+                        }}>{p.title}</strong>
+                        <div style={{ fontSize: '0.9rem', color: '#555' }}>{p.authors.join(', ')}</div>
+                        <div style={{ fontSize: '0.85rem' }}>
+                          {p.pdf_url && <a href={p.pdf_url} target="_blank" rel="noopener noreferrer">PDF</a>}
+                          {p.landing_url && p.pdf_url && ' | '}
+                          {p.landing_url && <a href={p.landing_url} target="_blank" rel="noopener noreferrer">Landing</a>}
+                        </div>
+                        <NoteEditor
+                          key={`note-paper-${p.id}`}
+                          initialNote={p.note ?? ''}
+                          onSave={(value) => saveNote('paper', p.id, value)}
+                          saving={savingTriageId === `paper-${p.id}`}
+                          saved={noteSavedId === `paper-${p.id}`}
+                        />
+                      </div>
+                      <button
+                        onClick={() => toggleDismissed(p)}
+                        disabled={savingTriageId === `paper-${p.id}`}
+                        style={triageButtonStyle}
+                      >
+                        {p.dismissed === 1 ? 'Restore' : 'Dismiss'}
+                      </button>
                     </div>
                   </li>
                 ))}
@@ -510,10 +715,40 @@ export default function App() {
             </div>
           ) : (
             <div>
-              {ideas.length === 0 && <div>No follow-up ideas yet. Analyze a paper to generate some.</div>}
+              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginBottom: '0.75rem' }}>
+                <label style={{ fontSize: '0.9rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={ideasStarredOnly}
+                    onChange={(e) => {
+                      setIdeasStarredOnly(e.target.checked);
+                      loadIdeas(e.target.checked);
+                    }}
+                  />{' '}
+                  Starred only
+                </label>
+                {triageError && <span style={{ color: 'red', fontSize: '0.85rem' }}>{triageError}</span>}
+              </div>
+              {ideas.length === 0 && (
+                <div>
+                  {ideasStarredOnly
+                    ? 'No starred ideas yet.'
+                    : 'No follow-up ideas yet. Analyze a paper to generate some.'}
+                </div>
+              )}
               {ideas.map(idea => (
                 <div key={idea.id} style={{ marginBottom: '0.75rem', border: '1px solid #ddd', borderRadius: '6px', padding: '0.75rem' }}>
-                  <strong>{idea.title}</strong>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
+                    <strong>{idea.title}</strong>
+                    <button
+                      onClick={() => toggleStarred(idea)}
+                      disabled={savingTriageId === `idea-${idea.id}`}
+                      style={triageButtonStyle}
+                      title={idea.starred === 1 ? 'Unstar' : 'Star this idea'}
+                    >
+                      {idea.starred === 1 ? '★ Starred' : '☆ Star'}
+                    </button>
+                  </div>
                   <div style={{ fontSize: '0.85rem', color: '#555' }}>from: {idea.paper_title}</div>
                   <div style={{ fontSize: '0.9rem' }}>
                     <div><em>Gap:</em> {idea.gap_description}</div>
@@ -526,6 +761,13 @@ export default function App() {
                       <span>No source PDF</span>
                     )}
                   </div>
+                  <NoteEditor
+                    key={`note-idea-${idea.id}`}
+                    initialNote={idea.note ?? ''}
+                    onSave={(value) => saveNote('idea', idea.id, value)}
+                    saving={savingTriageId === `idea-${idea.id}`}
+                    saved={noteSavedId === `idea-${idea.id}`}
+                  />
                 </div>
               ))}
             </div>
