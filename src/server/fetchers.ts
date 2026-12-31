@@ -11,18 +11,74 @@ export type PaperCandidate = {
 
 export interface PaperSourceFetcher {
   source: string;
-  fetchPapers(query: string, maxResults: number): Promise<PaperCandidate[]>;
+  fetchPapers(query: string, maxResults: number, recencyMonths: number): Promise<PaperCandidate[]>;
 }
 
 export const MAX_PAPERS_PER_SOURCE = Number(process.env.MAX_PAPERS_PER_SOURCE ?? 5);
+
+// Search results must stay current: a researcher planning new work cannot base
+// it on 20-year-old papers. Sources therefore only return recent results,
+// and the pipeline skips candidates older than this window (see pipeline.ts).
+// 24 months covers journal backlogs and reprints while still excluding the
+// ancient papers that relevance-sorted searches surface.
+export const DEFAULT_RECENCY_MONTHS = 24;
+
+/**
+ * Parse a publication date in any of the formats our sources emit
+ * (ISO 8601 with or without time, or plain YYYY-MM-DD) and return the
+ * calendar year, or null when the value is missing or unparsable.
+ */
+export function parsePublishedYear(publishedAt: string | null | undefined): number | null {
+  if (!publishedAt) return null;
+  const trimmed = String(publishedAt).trim();
+  if (trimmed.length < 4) return null;
+  const date = new Date(trimmed);
+  if (!Number.isNaN(date.getTime())) {
+    return date.getUTCFullYear();
+  }
+  const year = Number(trimmed.slice(0, 4));
+  return Number.isInteger(year) && year > 0 ? year : null;
+}
+
+/**
+ * Drop candidates whose parsed publication year falls before the most recent
+ * `recencyMonths` months, relative to `now`. Candidates without a parsable
+ * date are kept: silently dropping papers because a source omitted a field
+ * would make searches look empty.
+ */
+export function filterByRecency(candidates: PaperCandidate[], recencyMonths: number, now = new Date()): PaperCandidate[] {
+  if (recencyMonths <= 0) return candidates;
+  // The window covers the most recent N calendar months; the cutoff is the
+  // first of the month N months back. A negative month rolls the year back on
+  // its own, so this is correct for every value of N.
+  const cutoff = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - recencyMonths, 1));
+  return candidates.filter(c => {
+    const year = parsePublishedYear(c.published_at);
+    if (year === null) return true;
+    // Year granularity: keep a paper when its year-start is at or after the
+    // cutoff, so a paper from the cutoff month is never dropped.
+    return new Date(Date.UTC(year, 0, 1)) >= cutoff;
+  });
+}
 
 export class ArxivFetcher implements PaperSourceFetcher {
   source = 'arxiv';
   private baseUrl = process.env.ARXIV_API_URL ?? 'https://export.arxiv.org/api/query';
   private timeoutMs = Number(process.env.ARXIV_TIMEOUT_MS ?? 15000);
 
-  async fetchPapers(query: string, maxResults: number): Promise<PaperCandidate[]> {
-    const url = `${this.baseUrl}?search_query=all:${encodeURIComponent(query)}&start=0&max_results=${maxResults}&sortBy=relevance&sortOrder=descending`;
+  async fetchPapers(query: string, maxResults: number, recencyMonths: number): Promise<PaperCandidate[]> {
+    const now = new Date();
+    // A zero window must not produce an empty date range on the wire; the
+    // pipeline already skips the client-side filter in that case.
+    const months = Math.max(recencyMonths, 1);
+    // The window covers the most recent N calendar months; the cutoff is the
+    // first of the month N months back. With months=1 the range is the previous
+    // month only, so a zero window never produces an empty date range on the wire.
+    const cutoff = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - months, 1));
+    const range = `[${formatArxivDate(cutoff)}0000 TO ${formatArxivDate(now)}2359]`;
+    // Newest first, bounded to the recency window, so a run returns fresh
+    // papers instead of whatever the relevance ranking happens to top.
+    const url = `${this.baseUrl}?search_query=all:${encodeURIComponent(query)}+AND+submittedDate:${encodeURIComponent(range)}&start=0&max_results=${maxResults}&sortBy=submittedDate&sortOrder=descending`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -110,16 +166,22 @@ export class ArxivFetcher implements PaperSourceFetcher {
   }
 }
 
+function formatArxivDate(d: Date): string {
+  return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
 export class OpenAlexFetcher implements PaperSourceFetcher {
   source = 'openalex';
   private baseUrl = process.env.OPENALEX_API_URL ?? 'https://api.openalex.org/works';
   private timeoutMs = Number(process.env.OPENALEX_TIMEOUT_MS ?? 15000);
   private mailto = process.env.OPENALEX_MAILTO ?? '';
 
-  async fetchPapers(query: string, maxResults: number): Promise<PaperCandidate[]> {
+  async fetchPapers(query: string, maxResults: number, recencyMonths: number): Promise<PaperCandidate[]> {
     const params = new URLSearchParams();
     params.set('search', query);
-    params.set('filter', 'open_access.is_oa:true');
+    // OpenAlex's publication_year filter accepts a year, a single year on each
+    // side of the range operator, or a comma list (no span syntax).
+    params.set('filter', `open_access.is_oa:true,publication_year:${recentYears(recencyMonths).join(',')}`);
     params.set('per_page', String(maxResults));
     params.set('mailto', this.mailto);
     // Optional polite pool param
@@ -179,10 +241,11 @@ export class AclAnthologyFetcher implements PaperSourceFetcher {
   private timeoutMs = Number(process.env.ACL_TIMEOUT_MS ?? 15000);
   private mailto = process.env.OPENALEX_MAILTO ?? '';
 
-  async fetchPapers(query: string, maxResults: number): Promise<PaperCandidate[]> {
+  async fetchPapers(query: string, maxResults: number, recencyMonths: number): Promise<PaperCandidate[]> {
     const params = new URLSearchParams();
     params.set('search', query);
-    params.set('filter', 'open_access.is_oa:true');
+    // Same recency window as OpenAlex: see the year-list note there.
+    params.set('filter', `open_access.is_oa:true,publication_year:${recentYears(recencyMonths).join(',')}`);
     params.set('per_page', String(maxResults));
     params.set('mailto', this.mailto);
     const url = `${this.baseUrl}?${params.toString()}`;
@@ -232,4 +295,22 @@ export class AclAnthologyFetcher implements PaperSourceFetcher {
     }
     return candidates;
   }
+}
+
+/**
+ * The publication years inside the recency window, oldest first, for
+ * OpenAlex's comma-list `publication_year` filter. A month is included when its
+ * first day is at or after the cutoff (N months back); the current month is
+ * always included even though the cutoff may sit a few days into it.
+ */
+export function recentYears(recencyMonths: number, now = new Date()): number[] {
+  if (recencyMonths <= 0) return [];
+  const years: number[] = [];
+  // Walk month-firsts from the cutoff month (N months back) forward to the
+  // current month, oldest first.
+  for (let offset = recencyMonths; offset >= 0; offset--) {
+    const year = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - offset, 1)).getUTCFullYear();
+    if (years[years.length - 1] !== year) years.push(year);
+  }
+  return years;
 }
