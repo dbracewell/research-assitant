@@ -224,7 +224,8 @@ export default function App() {
               <button onClick={() => handleDelete(i.id)}>Delete</button>
             </div>
           </li>
-        ))}
+          );
+        })}
       </ul>
       {selectedId && (
         <div style={{ marginTop: '2rem' }}>
