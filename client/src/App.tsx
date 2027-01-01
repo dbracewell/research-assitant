@@ -305,6 +305,35 @@ export default function App() {
     }
   };
 
+  const handleUpdateInterest = async (
+    id: number,
+    name: string,
+    query: string,
+    sources: SourceSelection,
+  ): Promise<string | null> => {
+    try {
+      const updated = await requestJson({
+        url: `/api/interests/${id}`,
+        schema: interestSchema,
+        init: {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, query, sources }),
+        },
+        fallback: 'Could not update the interest',
+      });
+      setInterests(current => current.map(item => item.id === updated.id ? {
+        ...item,
+        name: updated.name,
+        query: updated.query,
+        sources_enabled: updated.sources_enabled,
+      } : item));
+      return null;
+    } catch (cause) {
+      return errorMessage(cause, 'Could not update the interest.');
+    }
+  };
+
   const handleDelete = async (id: number): Promise<string | null> => {
     try {
       const res = await fetch(`/api/interests/${id}`, { method: 'DELETE' });
@@ -321,7 +350,7 @@ export default function App() {
     const body: Record<string, unknown> = { schedule_enabled: enabled };
     if (expression.trim()) body.cron_expression = expression.trim();
     try {
-      await requestJson({
+      const updated = await requestJson({
         url: `/api/interests/${id}`,
         schema: interestSchema,
         init: {
@@ -331,7 +360,12 @@ export default function App() {
         },
         fallback: 'Could not save the schedule',
       });
-      await loadInterests();
+      setInterests(current => current.map(item => item.id === updated.id ? {
+        ...item,
+        cron_expression: updated.cron_expression,
+        schedule_enabled: updated.schedule_enabled,
+        next_run_at: updated.next_run_at,
+      } : item));
       if (selectedId === id) await loadRuns(id);
       return null;
     } catch (cause) {
@@ -581,6 +615,7 @@ export default function App() {
           onRun={id => void handleRun(id)}
           onDelete={handleDelete}
           onAdd={handleAdd}
+          onUpdate={handleUpdateInterest}
           onSaveSchedule={handleSaveSchedule}
         />
         <main className="workspace-main" id="workspace-main">

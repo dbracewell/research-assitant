@@ -5,6 +5,8 @@ import { extractPaperById } from './extraction.js';
 import { analyzePaperById } from './analysis.js';
 import { getInterestById, listPapers, createRun, finishRun, upsertPaper, type RunStatus } from '../db/index.js';
 
+export { validateCronExpression } from '../cron-validation.js';
+
 const FETCHER_CLASSES: Record<string, new () => PaperSourceFetcher> = {
   arxiv: ArxivFetcher,
   openalex: OpenAlexFetcher,
@@ -30,27 +32,6 @@ export type PipelineResult = {
   warnings: { source: string; error: string }[];
   error?: string;
 };
-
-/**
- * Validate a 5-field cron expression. Returns a human-readable error
- * message, or null when the expression is valid.
- */
-export function validateCronExpression(expr: unknown): string | null {
-  if (typeof expr !== 'string' || expr.trim() === '') {
-    return 'Cron expression is required';
-  }
-  const trimmed = expr.trim();
-  const fields = trimmed.split(/\s+/);
-  if (fields.length !== 5) {
-    return `Cron expression must have exactly 5 fields (minute hour day month weekday), got ${fields.length}`;
-  }
-  try {
-    new Cron(trimmed);
-    return null;
-  } catch (err) {
-    return `Invalid cron expression: ${err instanceof Error ? err.message : String(err)}`;
-  }
-}
 
 export function getNextRunTime(expr: string, from?: Date): Date | null {
   try {
