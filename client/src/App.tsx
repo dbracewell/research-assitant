@@ -39,6 +39,7 @@ type Paper = {
   external_id: string;
   title: string;
   authors: string[];
+  abstract: string | null;
   published_at: string | null;
   pdf_url: string | null;
   landing_url: string | null;
@@ -606,6 +607,7 @@ export default function App() {
                   <div style={{ marginTop: '1.5rem', border: '1px solid #ddd', padding: '1rem', borderRadius: '6px' }}>
                     <h3 style={{ marginTop: 0 }}>{p.title}</h3>
                     <div style={{ fontSize: '0.9rem', color: '#555', marginBottom: '0.5rem' }}>{p.authors.join(', ')}</div>
+                    {p.abstract && <p style={{ whiteSpace: 'pre-wrap', margin: '0 0 0.75rem' }}>{p.abstract}</p>}
                     <div style={{ marginBottom: '0.5rem' }}>
                       Status: <strong>{p.extraction_status ?? 'pending'}</strong>
                       {p.page_count !== null && <> | Pages: {p.page_count}</>}
