@@ -7,6 +7,8 @@ import { extractPaperById } from './extraction.js';
 import { analyzePaperById } from './analysis.js';
 import { runPipelineForInterest, validateCronExpression, getNextRunTime, DEFAULT_SOURCES } from './pipeline.js';
 import { InterestScheduler } from './scheduler.js';
+import { filterAndSortIdeas, filterAndSortPapers, PAPER_SOURCES, PROCESSING_STATUSES } from '../research-filters.js';
+import { toPaperResponse } from './responses.js';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 
@@ -42,6 +44,26 @@ const InterestSchema = z.object({
   }).optional(),
   cron_expression: z.string().optional(),
   schedule_enabled: z.boolean().optional(),
+});
+
+const queryBoolean = z.enum(['true', '1', 'false', '0']).transform(value => value === 'true' || value === '1');
+const queryInterestId = z.string()
+  .regex(/^[1-9]\d*$/, 'Invalid interestId')
+  .transform(value => Number(value))
+  .pipe(z.number().int().positive().max(Number.MAX_SAFE_INTEGER));
+
+const PaperListQuerySchema = z.object({
+  interestId: queryInterestId.optional(),
+  keyword: z.string().trim().max(200).optional(),
+  source: z.enum(PAPER_SOURCES).optional(),
+  status: z.enum(PROCESSING_STATUSES).optional(),
+  includeDismissed: queryBoolean.optional(),
+});
+
+const IdeaListQuerySchema = z.object({
+  interestId: queryInterestId.optional(),
+  keyword: z.string().trim().max(200).optional(),
+  starredOnly: queryBoolean.optional(),
 });
 
 app.get('/api/health', (c) => {
@@ -147,38 +169,14 @@ app.delete('/api/interests/:id', (c) => {
 });
 
 app.get('/api/papers', (c) => {
-  const interestIdParam = c.req.query('interestId');
-  const interestId = interestIdParam ? Number(interestIdParam) : undefined;
-  if (interestIdParam && Number.isNaN(interestId!)) {
-    return c.json({ error: 'Invalid interestId' }, 400);
+  const parsed = PaperListQuerySchema.safeParse(c.req.query());
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid paper filters', errors: parsed.error.flatten() }, 400);
   }
-  const includeParam = c.req.query('includeDismissed');
-  const includeDismissed = includeParam === 'true' || includeParam === '1';
+  const { interestId, keyword, source, status, includeDismissed = false } = parsed.data;
   const db = getDb();
   const papers = listPapers(db, { interestId, includeDismissed });
-  const out = papers.map(p => ({
-    id: p.id,
-    interest_id: p.interest_id,
-    source: p.source,
-    external_id: p.external_id,
-    title: p.title,
-    authors: JSON.parse(p.authors_json),
-    abstract: p.abstract,
-    published_at: p.published_at,
-    pdf_url: p.pdf_url,
-    landing_url: p.landing_url,
-    created_at: p.created_at,
-    extraction_status: p.extraction_status ?? null,
-    page_count: p.page_count ?? null,
-    word_count: p.word_count ?? null,
-    extracted_text: p.extracted_text ?? null,
-    extraction_error: p.extraction_error ?? null,
-    analysis_status: p.analysis_status ?? null,
-    summary: p.summary ?? null,
-    analysis_error: p.analysis_error ?? null,
-    dismissed: p.dismissed ?? 0,
-    note: p.note ?? null,
-  }));
+  const out = filterAndSortPapers(papers, { keyword, source, status, includeDismissed }).map(toPaperResponse);
   return c.json(out);
 });
 
@@ -193,9 +191,15 @@ app.get('/api/papers/:id/ideas', (c) => {
 });
 
 app.get('/api/ideas', (c) => {
+  const parsed = IdeaListQuerySchema.safeParse(c.req.query());
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid idea filters', errors: parsed.error.flatten() }, 400);
+  }
+  const { interestId, keyword, starredOnly = false } = parsed.data;
   const db = getDb();
-  const ideas = listAllIdeas(db);
-  return c.json(ideas);
+  const ideas = listAllIdeas(db, { interestId });
+  const out = filterAndSortIdeas(ideas, { keyword, starredOnly });
+  return c.json(out);
 });
 
 app.get('/api/runs', (c) => {
@@ -294,29 +298,7 @@ app.patch('/api/papers/:id', async (c) => {
   if (!updated) {
     return c.json({ error: 'Paper not found' }, 404);
   }
-  return c.json({
-    id: updated.id,
-    interest_id: updated.interest_id,
-    source: updated.source,
-    external_id: updated.external_id,
-    title: updated.title,
-    authors: JSON.parse(updated.authors_json),
-    abstract: updated.abstract,
-    published_at: updated.published_at,
-    pdf_url: updated.pdf_url,
-    landing_url: updated.landing_url,
-    created_at: updated.created_at,
-    extraction_status: updated.extraction_status ?? null,
-    page_count: updated.page_count ?? null,
-    word_count: updated.word_count ?? null,
-    extracted_text: updated.extracted_text ?? null,
-    extraction_error: updated.extraction_error ?? null,
-    analysis_status: updated.analysis_status ?? null,
-    summary: updated.summary ?? null,
-    analysis_error: updated.analysis_error ?? null,
-    dismissed: updated.dismissed ?? 0,
-    note: updated.note ?? null,
-  });
+  return c.json(toPaperResponse(updated));
 });
 
 // Serve React build in production

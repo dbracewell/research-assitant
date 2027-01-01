@@ -526,19 +526,39 @@ export type ResearchIdeaWithPaper = ResearchIdea & {
   paper_title: string;
   paper_id: number;
   pdf_url: string | null;
+  interest_id: number;
+  paper_dismissed: number;
 };
 
-export function listAllIdeas(db: Database.Database, options: { starredOnly?: boolean } = {}): ResearchIdeaWithPaper[] {
-  const where = options.starredOnly ? ` WHERE IFNULL(ri.starred, 0) = 1` : '';
+export type IdeaListOptions = {
+  interestId?: number;
+  starredOnly?: boolean;
+  includeDismissed?: boolean;
+};
+
+export function listAllIdeas(db: Database.Database, options: IdeaListOptions = {}): ResearchIdeaWithPaper[] {
+  const where: string[] = [];
+  const params: number[] = [];
+  if (options.interestId != null) {
+    where.push('p.interest_id = ?');
+    params.push(options.interestId);
+  }
+  if (options.starredOnly) {
+    where.push('IFNULL(ri.starred, 0) = 1');
+  }
+  if (!options.includeDismissed) {
+    where.push('IFNULL(p.dismissed, 0) = 0');
+  }
+  const whereClause = where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '';
   const stmt = db.prepare(`
     SELECT ri.id, ri.paper_id, ri.title, ri.gap_description, ri.proposed_followup, ri.created_at, ri.starred, ri.note,
-           p.title AS paper_title, p.pdf_url
+           p.title AS paper_title, p.pdf_url, p.interest_id, IFNULL(p.dismissed, 0) AS paper_dismissed
     FROM research_ideas ri
     JOIN papers p ON p.id = ri.paper_id
-    ${where}
+    ${whereClause}
     ORDER BY ri.created_at DESC, ri.id DESC
   `);
-  return stmt.all() as unknown as ResearchIdeaWithPaper[];
+  return stmt.all(...params) as unknown as ResearchIdeaWithPaper[];
 }
 
 export type RunTrigger = 'scheduled' | 'manual';
