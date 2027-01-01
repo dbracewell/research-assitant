@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { ArxivFetcher, OpenAlexFetcher, AclAnthologyFetcher, filterByRecency, parsePublishedDate, parsePublishedYear, recencyCutoff, recentYears } from './fetchers.js';
+import { ArxivFetcher, OpenAlexFetcher, AclAnthologyFetcher, ACL_ANTHOLOGY_SOURCE_ID, abstractFromInvertedIndex, filterByRecency, parsePublishedDate, parsePublishedYear, recencyCutoff, recentYears } from './fetchers.js';
 import { paperMatches } from '../paper-identity.js';
 
 const sampleAtom = `<?xml version="1.0" encoding="UTF-8"?>
@@ -214,6 +214,70 @@ describe('OpenAlexFetcher mapWorks', () => {
   });
 });
 
+describe('OpenAlex record recovery', () => {
+  it('reconstructs abstracts in position order, including repeated words', () => {
+    expect(abstractFromInvertedIndex({
+      'A': [0],
+      'small': [1],
+      'test': [2, 4],
+      'abstract': [3],
+    })).toBe('A small test abstract test');
+    expect(abstractFromInvertedIndex({ invalid: 'not-an-array' })).toBeNull();
+  });
+
+  it('selects direct PDFs from best_oa_location and all available locations', () => {
+    const fetcher = new OpenAlexFetcher();
+    const base = {
+      title: 'Recovered paper',
+      publication_date: '2026-01-01',
+      open_access: { is_oa: true, oa_url: 'https://example.com/landing' },
+      primary_location: { landing_page_url: 'https://example.com/landing' },
+    };
+    const candidates = fetcher.mapWorks([
+      {
+        ...base,
+        id: 'https://openalex.org/W301',
+        best_oa_location: { pdf_url: 'https://example.com/best.pdf?download=1' },
+      },
+      {
+        ...base,
+        id: 'https://openalex.org/W302',
+        best_oa_location: { pdf_url: null },
+        locations: [
+          { is_oa: false, pdf_url: 'https://example.com/closed.pdf' },
+          { landing_page_url: 'https://example.com/not-a-pdf' },
+          { is_oa: true, pdf_url: 'https://example.com/location.PDF' },
+        ],
+      },
+      {
+        ...base,
+        id: 'https://openalex.org/W303',
+        title: '',
+        best_oa_location: { pdf_url: 'https://example.com/blank-title.pdf' },
+      },
+    ]);
+
+    expect(candidates.map(candidate => candidate.external_id)).toEqual(['W301', 'W302']);
+    expect(candidates[0].pdf_url).toBe('https://example.com/best.pdf?download=1');
+    expect(candidates[1].pdf_url).toBe('https://example.com/location.PDF');
+  });
+
+  it('rejects empty, malformed, and incorrectly shaped JSON responses', async () => {
+    for (const body of ['', 'not json', 'null', '{}', '{"results":null}', '{"results":[null]}']) {
+      vi.stubGlobal('fetch', () => Promise.resolve(new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })));
+      await expect(new OpenAlexFetcher().fetchPapers('quantum', 5, 0)).rejects.toThrow();
+    }
+  });
+
+  it('surfaces HTTP failures instead of returning blank records', async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('unavailable', { status: 503 })));
+    await expect(new OpenAlexFetcher().fetchPapers('quantum', 5, 0)).rejects.toThrow('503');
+  });
+});
+
 describe('OpenAlexFetcher recency query', () => {
   it('uses an inclusive full-date filter and omits it for a zero window', async () => {
     const fetches: string[] = [];
@@ -238,7 +302,7 @@ describe('OpenAlexFetcher recency query', () => {
 });
 
 describe('AclAnthologyFetcher recency query', () => {
-  it('uses the same full-date filter and disables it for a zero window', async () => {
+  it('uses the ACL source restriction and the same full-date filter', async () => {
     const fetches: string[] = [];
     vi.stubGlobal('fetch', (url: string) => {
       fetches.push(url);
@@ -252,7 +316,8 @@ describe('AclAnthologyFetcher recency query', () => {
     const datedFilter = new URL(fetches[0]).searchParams.get('filter') ?? '';
     const undatedFilter = new URL(fetches[1]).searchParams.get('filter') ?? '';
     expect(datedFilter).toContain(`publication_date:>=${recencyCutoff(24, new Date()).toISOString().slice(0, 10)}`);
-    expect(undatedFilter).toBe('open_access.is_oa:true');
+    expect(datedFilter).toContain(`primary_location.source.id:${ACL_ANTHOLOGY_SOURCE_ID}`);
+    expect(undatedFilter).toBe(`open_access.is_oa:true,primary_location.source.id:${ACL_ANTHOLOGY_SOURCE_ID}`);
     expect(undatedFilter).not.toContain('publication_date');
   });
 });
@@ -283,6 +348,76 @@ describe('AclAnthologyFetcher mapWorks', () => {
     expect(c.landing_url).toBe('https://aclanthology.org/2020.acl-main.1/');
     expect(c.doi).toBe('10.18653/v1/2020.acl-main.1');
     expect(c.title).toBe('ACL Paper');
+  });
+});
+
+describe('AclAnthologyFetcher record validation', () => {
+  it('excludes non-ACL and lookalike hosts and canonicalizes ACL links', () => {
+    const fetcher = new AclAnthologyFetcher();
+    const aclWork = {
+      id: 'https://openalex.org/W400',
+      doi: '10.18653/v1/2020.acl-main.1',
+      title: 'ACL Paper',
+      primary_location: {
+        landing_page_url: 'http://www.aclanthology.org/2020.acl-main.1/?from=search',
+        source: { id: `https://openalex.org/${ACL_ANTHOLOGY_SOURCE_ID}`, display_name: 'ACL Anthology' },
+      },
+    };
+    const candidates = fetcher.mapWorks([
+      aclWork,
+      {
+        ...aclWork,
+        id: 'https://openalex.org/W401',
+        title: 'Other venue',
+        doi: null,
+        primary_location: { landing_page_url: 'https://arxiv.org/abs/2101.00001' },
+      },
+      {
+        ...aclWork,
+        id: 'https://openalex.org/W402',
+        title: 'Lookalike host',
+        doi: null,
+        primary_location: { landing_page_url: 'https://aclanthology.org.evil.example/2020.acl-main.1/' },
+      },
+      { ...aclWork, id: 'https://openalex.org/W403', title: '' },
+      null,
+    ]);
+
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0].external_id).toBe('2020.acl-main.1');
+    expect(candidates[0].landing_url).toBe('https://aclanthology.org/2020.acl-main.1/');
+    expect(candidates[0].pdf_url).toBe('https://aclanthology.org/2020.acl-main.1.pdf');
+  });
+
+  it('finds ACL IDs on alternate locations and supports legacy IDs', () => {
+    const fetcher = new AclAnthologyFetcher();
+    const candidates = fetcher.mapWorks([
+      {
+        id: 'https://openalex.org/W410',
+        title: 'Alternate ACL location',
+        primary_location: { landing_page_url: 'https://arxiv.org/abs/2101.00001' },
+        locations: [{ pdf_url: 'https://aclanthology.org/P19-1001.pdf' }],
+      },
+      {
+        id: 'https://openalex.org/W411',
+        title: 'DOI ACL identity',
+        doi: 'https://doi.org/10.18653/v1/2021.emnlp-main.2',
+        primary_location: { landing_page_url: 'https://example.com/paper' },
+      },
+    ]);
+
+    expect(candidates.map(candidate => candidate.external_id)).toEqual(['P19-1001', '2021.emnlp-main.2']);
+    expect(candidates[0].landing_url).toBe('https://aclanthology.org/P19-1001/');
+    expect(candidates[1].pdf_url).toBe('https://aclanthology.org/2021.emnlp-main.2.pdf');
+  });
+
+  it('rejects malformed ACL payloads and HTTP errors', async () => {
+    for (const body of ['', '{bad json', 'null', '{}', '{"results":{}}', '{"results":[null]}']) {
+      vi.stubGlobal('fetch', () => Promise.resolve(new Response(body, { status: 200 })));
+      await expect(new AclAnthologyFetcher().fetchPapers('transformer', 5, 0)).rejects.toThrow();
+    }
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('unavailable', { status: 503 })));
+    await expect(new AclAnthologyFetcher().fetchPapers('transformer', 5, 0)).rejects.toThrow('503');
   });
 });
 
