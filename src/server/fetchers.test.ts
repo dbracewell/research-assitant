@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { ArxivFetcher, OpenAlexFetcher, AclAnthologyFetcher, filterByRecency, parsePublishedYear, recentYears } from './fetchers.js';
+import { ArxivFetcher, OpenAlexFetcher, AclAnthologyFetcher, filterByRecency, parsePublishedDate, parsePublishedYear, recencyCutoff, recentYears } from './fetchers.js';
+import { paperMatches } from '../paper-identity.js';
 
 const sampleAtom = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -49,7 +50,7 @@ describe('ArxivFetcher parseAtom', () => {
 });
 
 describe('ArxivFetcher recency query', () => {
-  it('sorts by newest submission and bounds the query to the recency window', async () => {
+  it('sorts by newest submission and uses the exact full-date cutoff', async () => {
     const fetches: string[] = [];
     vi.stubGlobal('fetch', (url: string) => {
       fetches.push(url);
@@ -64,19 +65,15 @@ describe('ArxivFetcher recency query', () => {
     expect(url.searchParams.get('sortOrder')).toBe('descending');
     const query = url.searchParams.get('search_query') ?? '';
     expect(query).toContain('all:quantum');
-    // The submittedDate range is UTC from the first of the month 24 months ago
-    // to today.
     const now = new Date();
-    const cutoff = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 24, 1));
+    const cutoff = recencyCutoff(24, now);
     const lower = `${cutoff.getUTCFullYear()}${String(cutoff.getUTCMonth() + 1).padStart(2, '0')}${String(cutoff.getUTCDate()).padStart(2, '0')}0000`;
     const upper = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, '0')}${String(now.getUTCDate()).padStart(2, '0')}2359`;
     expect(query).toContain(`submittedDate:[${lower} TO ${upper}]`);
-    // The range must actually span roughly two years, not zero.
     expect(cutoff.getTime()).toBeLessThan(now.getTime());
-    expect(new Date(cutoff.getTime()).getUTCFullYear()).toBe(now.getUTCFullYear() - 2);
   });
 
-  it('keeps the recency window at least the current month even for large values', async () => {
+  it('omits the submittedDate restriction when the window is zero', async () => {
     const fetches: string[] = [];
     vi.stubGlobal('fetch', (url: string) => {
       fetches.push(url);
@@ -85,41 +82,37 @@ describe('ArxivFetcher recency query', () => {
     const fetcher = new ArxivFetcher();
     await fetcher.fetchPapers('x', 5, 0);
     const query = new URL(fetches[0]).searchParams.get('search_query') ?? '';
-    // 0 months means "no window" on the client side; arXiv must not be asked
-    // for an empty range, so the window degrades to the last month only.
-    const today = new Date();
-    const cutoff = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - 1, 1));
-    const start = `${cutoff.getUTCFullYear()}${String(cutoff.getUTCMonth() + 1).padStart(2, '0')}${String(cutoff.getUTCDate()).padStart(2, '0')}`;
-    expect(query).toContain(`submittedDate:[${start}0000 TO`);
+    expect(query).toBe('all:x');
+    expect(query).not.toContain('submittedDate');
   });
 });
 
 describe('filterByRecency', () => {
   const now = new Date('2026-07-15T12:00:00Z');
 
-  it('drops papers older than the window, keeps recent ones', () => {
-    // 24 months back from 2026-07 is 2024-07. The filter compares at year
-    // granularity, so a paper is kept when its year-start is at or after the
-    // cutoff: 2025 and 2026 papers are kept, 2024 and 2023 are dropped.
+  it('compares full dates at the exact cutoff and keeps the cutoff month', () => {
+    // 24 months back from 2026-07-15 starts the inclusive window on 2024-07-01.
     const candidates = [
       { external_id: 'a', title: 'Recent', authors: [], published_at: '2026-06-01' },
       { external_id: 'b', title: 'In the window', authors: [], published_at: '2025-08-15' },
-      { external_id: 'c', title: 'Boundary year', authors: [], published_at: '2024-08-15' },
-      { external_id: 'd', title: 'Just before the window', authors: [], published_at: '2024-06-30' },
-      { external_id: 'e', title: 'Aged', authors: [], published_at: '2023-12-31' },
+      { external_id: 'c', title: 'Cutoff day', authors: [], published_at: '2024-07-01' },
+      { external_id: 'd', title: 'Later in cutoff month', authors: [], published_at: '2024-07-20T00:00:00Z' },
+      { external_id: 'e', title: 'Just before the cutoff', authors: [], published_at: '2024-06-30' },
+      { external_id: 'f', title: 'Aged', authors: [], published_at: '2023-12-31' },
     ];
     const kept = filterByRecency(candidates, 24, now);
-    expect(kept.map(c => c.external_id)).toEqual(['a', 'b']);
+    expect(kept.map(c => c.external_id)).toEqual(['a', 'b', 'c', 'd']);
   });
 
-  it('keeps candidates without a parsable date rather than dropping them', () => {
+  it('keeps candidates without a parsable full date rather than dropping them', () => {
     const candidates = [
       { external_id: 'a', title: 'No date', authors: [], published_at: null },
       { external_id: 'b', title: 'Garbage date', authors: [], published_at: 'unknown' },
-      { external_id: 'c', title: 'No such year', authors: [], published_at: '9999-99-99' },
+      { external_id: 'c', title: 'No such date', authors: [], published_at: '9999-99-99' },
+      { external_id: 'd', title: 'Year only', authors: [], published_at: '2020' },
     ];
     const kept = filterByRecency(candidates, 24, now);
-    expect(kept.map(c => c.external_id)).toEqual(['a', 'b', 'c']);
+    expect(kept.map(c => c.external_id)).toEqual(['a', 'b', 'c', 'd']);
   });
 
   it('keeps everything when the window is 0 or negative', () => {
@@ -129,6 +122,16 @@ describe('filterByRecency', () => {
     ];
     expect(filterByRecency(candidates, 0, now).map(c => c.external_id)).toEqual(['a', 'b']);
     expect(filterByRecency(candidates, -5, now).map(c => c.external_id)).toEqual(['a', 'b']);
+  });
+});
+
+describe('parsePublishedDate', () => {
+  it('parses full ISO dates and rejects incomplete or invalid dates', () => {
+    expect(parsePublishedDate('2024-07-01')?.toISOString()).toBe('2024-07-01T00:00:00.000Z');
+    expect(parsePublishedDate('2024-07-20T12:30:00Z')?.toISOString()).toBe('2024-07-20T12:30:00.000Z');
+    expect(parsePublishedDate('2024-07')).toBeNull();
+    expect(parsePublishedDate('2024')).toBeNull();
+    expect(parsePublishedDate('2024-02-30')).toBeNull();
   });
 });
 
@@ -179,6 +182,7 @@ describe('OpenAlexFetcher mapWorks', () => {
         publication_date: '2022-05-01',
         authorships: [{ author: { display_name: 'Alice' } }, { author: { display_name: 'Bob' } }],
         open_access: { is_oa: true, oa_url: 'https://example.com/paper.pdf' },
+        abstract_inverted_index: { 'Open': [0], 'access': [1], 'paper': [2] },
         primary_location: { landing_page_url: 'https://example.com/landing' },
       },
       {
@@ -204,36 +208,37 @@ describe('OpenAlexFetcher mapWorks', () => {
     expect(c.title).toBe('Open Access Paper');
     expect(c.authors).toEqual(['Alice', 'Bob']);
     expect(c.pdf_url).toBe('https://example.com/paper.pdf');
+    expect(c.abstract).toBe('Open access paper');
     expect(c.landing_url).toBe('https://example.com/landing');
     expect(c.published_at).toBe('2022-05-01');
   });
 });
 
 describe('OpenAlexFetcher recency query', () => {
-  it('filters works to the recent publication years', async () => {
+  it('uses an inclusive full-date filter and omits it for a zero window', async () => {
     const fetches: string[] = [];
     vi.stubGlobal('fetch', (url: string) => {
       fetches.push(url);
       return Promise.resolve(new Response(JSON.stringify({ results: [] }), { status: 200, headers: { 'content-type': 'application/json' } }));
     });
     const fetcher = new OpenAlexFetcher();
-    const now = new Date('2026-12-31T21:00:00Z');
     await fetcher.fetchPapers('quantum', 5, 24);
+    await fetcher.fetchPapers('quantum', 5, 0);
 
-    expect(fetches).toHaveLength(1);
-    const url = new URL(fetches[0]);
-    const filter = url.searchParams.get('filter') ?? '';
-    expect(filter).toContain('open_access.is_oa:true');
-    // The filter asks for exactly the publication years inside the 24-month
-    // window (computed from the real clock, as does the fetcher).
-    const expected = recentYears(24, new Date());
-    expect(expected.length).toBeGreaterThanOrEqual(2);
-    expect(filter).toContain(`publication_year:${expected.join(',')}`);
+    expect(fetches).toHaveLength(2);
+    const datedFilter = new URL(fetches[0]).searchParams.get('filter') ?? '';
+    const undatedFilter = new URL(fetches[1]).searchParams.get('filter') ?? '';
+    const expectedDate = recencyCutoff(24, new Date()).toISOString().slice(0, 10);
+    expect(datedFilter).toContain('open_access.is_oa:true');
+    expect(datedFilter).toContain(`publication_date:>=${expectedDate}`);
+    expect(datedFilter).not.toContain('publication_year:');
+    expect(undatedFilter).toBe('open_access.is_oa:true');
+    expect(undatedFilter).not.toContain('publication_date');
   });
 });
 
 describe('AclAnthologyFetcher recency query', () => {
-  it('filters works to the recent publication years', async () => {
+  it('uses the same full-date filter and disables it for a zero window', async () => {
     const fetches: string[] = [];
     vi.stubGlobal('fetch', (url: string) => {
       fetches.push(url);
@@ -241,11 +246,14 @@ describe('AclAnthologyFetcher recency query', () => {
     });
     const fetcher = new AclAnthologyFetcher();
     await fetcher.fetchPapers('transformer', 5, 24);
+    await fetcher.fetchPapers('transformer', 5, 0);
 
-    expect(fetches).toHaveLength(1);
-    const filter = new URL(fetches[0]).searchParams.get('filter') ?? '';
-    expect(filter).toContain('publication_year:');
-    expect(filter).not.toContain('open_access.is_oa:true,publication_year:,');
+    expect(fetches).toHaveLength(2);
+    const datedFilter = new URL(fetches[0]).searchParams.get('filter') ?? '';
+    const undatedFilter = new URL(fetches[1]).searchParams.get('filter') ?? '';
+    expect(datedFilter).toContain(`publication_date:>=${recencyCutoff(24, new Date()).toISOString().slice(0, 10)}`);
+    expect(undatedFilter).toBe('open_access.is_oa:true');
+    expect(undatedFilter).not.toContain('publication_date');
   });
 });
 
@@ -279,26 +287,13 @@ describe('AclAnthologyFetcher mapWorks', () => {
 });
 
 describe('Deduplication across sources', () => {
-  it('deduplicates overlapping candidates by DOI and normalized title', () => {
-    const normalize = (t: string) => t.toLowerCase().trim().replace(/\s+/g, ' ');
-    const candidates = [
-      { source: 'arxiv', candidate: { doi: '10.1/abc', title: 'Test Paper' } },
-      { source: 'openalex', candidate: { doi: '10.1/abc', title: 'Test Paper ' } },
-      { source: 'acl_anthology', candidate: { doi: null, title: 'Other Paper' } },
-      { source: 'arxiv', candidate: { doi: null, title: 'Test Paper' } },
-    ];
-    const seen = new Map<string, boolean>();
-    const unique: typeof candidates = [];
-    for (const item of candidates) {
-      const key = item.candidate.doi ? `doi:${item.candidate.doi}` : `title:${normalize(item.candidate.title)}`;
-      if (seen.has(key)) continue;
-      seen.set(key, true);
-      unique.push(item);
-    }
-    // DOI duplicate removed, title-only candidate kept separately from DOI candidate
-    expect(unique).toHaveLength(3);
-    expect(unique[0].candidate.doi).toBe('10.1/abc');
-    expect(unique[1].candidate.title).toBe('Other Paper');
-    expect(unique[2].candidate.title).toBe('Test Paper');
+  it('matches candidates by normalized DOI or title when DOI presence differs', () => {
+    const withDoi = { doi: 'https://DOI.org/10.1/ABC', title: 'Test Paper: A Study!' };
+    const withoutDoi = { doi: null, title: ' test paper a study ' };
+    const other = { doi: null, title: 'Other Paper' };
+    expect(paperMatches(withDoi, { doi: '10.1/abc', title: 'Different title' })).toBe(true);
+    expect(paperMatches(withDoi, withoutDoi)).toBe(true);
+    expect(paperMatches(withoutDoi, withDoi)).toBe(true);
+    expect(paperMatches(withDoi, other)).toBe(false);
   });
 });

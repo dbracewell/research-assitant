@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';
+import { normalizeDoi, paperMatches } from '../paper-identity.js';
 
 export type ResearchInterest = {
   id: number;
@@ -232,31 +233,126 @@ export function listPapers(db: Database.Database, options: number | PaperListOpt
   return stmt.all(...params) as unknown as Paper[];
 }
 
-export function createPaper(db: Database.Database, data: PaperCreate): Paper | null {
-  const stmt = db.prepare(`
-    INSERT OR IGNORE INTO papers (
-      interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-  `);
-  try {
-    stmt.run(
-      data.interest_id,
-      data.source,
-      data.external_id,
-      data.doi ?? null,
-      data.title,
-      data.authors_json,
-      data.abstract ?? null,
-      data.published_at ?? null,
-      data.pdf_url ?? null,
-      data.landing_url ?? null
+export type PaperUpsertResult = {
+  paper: Paper;
+  created: boolean;
+};
+
+/**
+ * Store a paper once per interest, using both DOI and title identity. The
+ * source/external-id constraint is only a fallback: two repositories can use
+ * different ids for the same paper, and one record may not have a DOI yet.
+ */
+export function upsertPaper(db: Database.Database, data: PaperCreate): PaperUpsertResult {
+  const save = db.transaction((): PaperUpsertResult => {
+    const doi = normalizeDoi(data.doi);
+    const rows = db.prepare(`SELECT ${PAPER_COLUMNS} FROM papers WHERE interest_id = ?`)
+      .all(data.interest_id) as unknown as Paper[];
+
+    const identityMatch = rows.find(row => paperMatches(data, row));
+    const sourceMatch = rows.find(row => row.source === data.source && row.external_id === data.external_id);
+    const existing = identityMatch ?? sourceMatch;
+
+    if (!existing) {
+      const info = db.prepare(`
+        INSERT INTO papers (
+          interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      `).run(
+        data.interest_id,
+        data.source,
+        data.external_id,
+        doi,
+        data.title,
+        data.authors_json,
+        data.abstract ?? null,
+        data.published_at ?? null,
+        data.pdf_url ?? null,
+        data.landing_url ?? null,
+      );
+      const paper = getPaperById(db, Number(info.lastInsertRowid));
+      if (!paper) throw new Error('Paper insert did not return a row');
+      return { paper, created: true };
+    }
+
+    const merged = mergePaperMetadata(existing, data);
+    db.prepare(`
+      UPDATE papers
+      SET doi = ?, title = ?, authors_json = ?, abstract = ?, published_at = ?, pdf_url = ?, landing_url = ?
+      WHERE id = ?
+    `).run(
+      merged.doi,
+      merged.title,
+      merged.authors_json,
+      merged.abstract,
+      merged.published_at,
+      merged.pdf_url,
+      merged.landing_url,
+      existing.id,
     );
+    const paper = getPaperById(db, existing.id);
+    if (!paper) throw new Error('Paper update did not return a row');
+    return { paper, created: false };
+  });
+  return save();
+}
+
+export function createPaper(db: Database.Database, data: PaperCreate): Paper | null {
+  return upsertPaper(db, data).paper;
+}
+
+function parseAuthors(raw: string): string[] {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!Array.isArray(value)) return [];
+    return value
+      .filter((author): author is string => typeof author === 'string')
+      .map(author => author.trim())
+      .filter(Boolean);
   } catch {
-    return null;
+    return [];
   }
-  const get = db.prepare(`SELECT ${PAPER_COLUMNS} FROM papers WHERE interest_id = ? AND source = ? AND external_id = ?`);
-  const row = get.get(data.interest_id, data.source, data.external_id) as unknown as Paper | undefined;
-  return row ?? null;
+}
+
+function mergeAuthors(existing: string, incoming: string): string {
+  const authors = parseAuthors(existing);
+  for (const author of parseAuthors(incoming)) {
+    if (!authors.includes(author)) authors.push(author);
+  }
+  return JSON.stringify(authors);
+}
+
+function pdfUrlRank(url: string | null | undefined): number {
+  if (!url) return -1;
+  let path = url;
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    path = url.split(/[?#]/, 1)[0];
+  }
+  const lower = path.toLowerCase();
+  const fullUrl = url.toLowerCase();
+  if ((fullUrl.includes('arxiv.org/pdf/') || fullUrl.includes('aclanthology.org/')) && (lower.includes('/pdf/') || lower.endsWith('.pdf'))) {
+    return 3;
+  }
+  return lower.endsWith('.pdf') ? 2 : 0;
+}
+
+function mergePaperMetadata(existing: Paper, incoming: PaperCreate): Pick<Paper, 'doi' | 'title' | 'authors_json' | 'abstract' | 'published_at' | 'pdf_url' | 'landing_url'> {
+  const existingDoi = normalizeDoi(existing.doi);
+  const incomingDoi = normalizeDoi(incoming.doi);
+  const existingPdf = existing.pdf_url ?? null;
+  const incomingPdf = incoming.pdf_url ?? null;
+  const pdfUrl = pdfUrlRank(incomingPdf) > pdfUrlRank(existingPdf) ? incomingPdf : existingPdf ?? incomingPdf;
+  return {
+    doi: existingDoi ?? incomingDoi,
+    title: existing.title.trim() ? existing.title : incoming.title,
+    authors_json: mergeAuthors(existing.authors_json, incoming.authors_json),
+    abstract: existing.abstract?.trim() ? existing.abstract : incoming.abstract ?? null,
+    published_at: existing.published_at?.trim() ? existing.published_at : incoming.published_at ?? null,
+    pdf_url: pdfUrl,
+    landing_url: existing.landing_url?.trim() ? existing.landing_url : incoming.landing_url ?? null,
+  };
 }
 
 export function getPaperById(db: Database.Database, id: number): Paper | undefined {

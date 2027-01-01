@@ -68,6 +68,77 @@ describe('Paper deduplication', () => {
     expect(papers).toHaveLength(1);
     expect(papers[0].external_id).toBe('2101.00001');
   });
+
+  it('deduplicates candidates when DOI presence differs and merges metadata and PDF', () => {
+    const interest = createInterest(db, { name: 'Test', query: 'q' });
+    const first = createPaper(db, {
+      interest_id: interest.id,
+      source: 'arxiv',
+      external_id: '2101.00001',
+      doi: null,
+      title: 'A Study: State-of-the-Art, Revisited!',
+      authors_json: JSON.stringify(['Alice']),
+      abstract: 'Useful abstract',
+      published_at: '2026-01-01',
+      pdf_url: null,
+      landing_url: 'https://arxiv.org/abs/2101.00001',
+    });
+    expect(first).not.toBeNull();
+
+    const second = createPaper(db, {
+      interest_id: interest.id,
+      source: 'openalex',
+      external_id: 'W123',
+      doi: 'https://DOI.ORG/10.1000/ABC',
+      title: 'a study state of the art revisited',
+      authors_json: JSON.stringify(['Alice', 'Bob']),
+      abstract: null,
+      published_at: null,
+      pdf_url: 'https://example.org/paper.pdf?download=1',
+      landing_url: null,
+    });
+    expect(second?.id).toBe(first?.id);
+    expect(second?.doi).toBe('10.1000/abc');
+    expect(second?.pdf_url).toBe('https://example.org/paper.pdf?download=1');
+    expect(second?.abstract).toBe('Useful abstract');
+    expect(JSON.parse(second?.authors_json ?? '[]')).toEqual(['Alice', 'Bob']);
+
+    // A later title-only record also matches the existing DOI-bearing row.
+    const third = createPaper(db, {
+      interest_id: interest.id,
+      source: 'acl_anthology',
+      external_id: '2026.acl-main.1',
+      doi: null,
+      title: ' A study   state of the art revisited ',
+      authors_json: JSON.stringify(['Carol']),
+      pdf_url: 'https://aclanthology.org/2026.acl-main.1.pdf',
+    });
+    expect(third?.id).toBe(first?.id);
+    expect(third?.pdf_url).toBe('https://aclanthology.org/2026.acl-main.1.pdf');
+    expect(listPapers(db, interest.id)).toHaveLength(1);
+  });
+
+  it('matches a normalized DOI even when titles differ', () => {
+    const interest = createInterest(db, { name: 'Test', query: 'q' });
+    const first = createPaper(db, {
+      interest_id: interest.id,
+      source: 'arxiv',
+      external_id: '2101.00001',
+      doi: '10.1000/ABC',
+      title: 'Original title',
+      authors_json: '[]',
+    });
+    const second = createPaper(db, {
+      interest_id: interest.id,
+      source: 'openalex',
+      external_id: 'W123',
+      doi: 'https://doi.org/10.1000/abc',
+      title: 'A different source title',
+      authors_json: '[]',
+    });
+    expect(second?.id).toBe(first?.id);
+    expect(listPapers(db, interest.id)).toHaveLength(1);
+  });
 });
 
 describe('Triage persistence', () => {

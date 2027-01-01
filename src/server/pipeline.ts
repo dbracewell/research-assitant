@@ -1,9 +1,9 @@
 import { Cron } from 'croner';
 import type Database from 'better-sqlite3';
-import { ArxivFetcher, OpenAlexFetcher, AclAnthologyFetcher, MAX_PAPERS_PER_SOURCE, DEFAULT_RECENCY_MONTHS, filterByRecency, type PaperSourceFetcher } from './fetchers.js';
+import { ArxivFetcher, OpenAlexFetcher, AclAnthologyFetcher, MAX_PAPERS_PER_SOURCE, DEFAULT_RECENCY_MONTHS, filterByRecency, type PaperCandidate, type PaperSourceFetcher } from './fetchers.js';
 import { extractPaperById } from './extraction.js';
 import { analyzePaperById } from './analysis.js';
-import { getInterestById, listPapers, createRun, finishRun, type RunStatus } from '../db/index.js';
+import { getInterestById, listPapers, createRun, finishRun, upsertPaper, type RunStatus } from '../db/index.js';
 
 const FETCHER_CLASSES: Record<string, new () => PaperSourceFetcher> = {
   arxiv: ArxivFetcher,
@@ -114,7 +114,7 @@ export async function runPipelineForInterest(
   const results = await Promise.all(fetchPromises);
 
   const warnings: { source: string; error: string }[] = [];
-  const allCandidates: { source: string; candidate: PaperCandidateLike }[] = [];
+  const allCandidates: { source: string; candidate: PaperCandidate }[] = [];
   for (const r of results) {
     if (r.status === 'fulfilled') {
       for (const cand of filterByRecency(r.candidates, RECENCY_MONTHS)) {
@@ -125,48 +125,27 @@ export async function runPipelineForInterest(
     }
   }
 
-  // Deduplicate by DOI or normalized title
-  const normalizeTitle = (t: string) => t.toLowerCase().trim().replace(/\s+/g, ' ');
-  const seen = new Map<string, boolean>();
-  const unique: { source: string; candidate: PaperCandidateLike }[] = [];
-  for (const { source, candidate } of allCandidates) {
-    const key = candidate.doi ? `doi:${candidate.doi}` : `title:${normalizeTitle(candidate.title)}`;
-    if (seen.has(key)) continue;
-    seen.set(key, true);
-    unique.push({ source, candidate });
-  }
-
-  const insertStmt = db.prepare(`
-    INSERT OR IGNORE INTO papers (
-      interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-  `);
-  const existingCheck = db.prepare(`SELECT doi, title FROM papers WHERE interest_id = ?`);
-  const existingRows = existingCheck.all(interestId) as { doi: string | null; title: string }[];
-  const existingKeys = new Set(existingRows.map(r => r.doi ? `doi:${r.doi}` : `title:${normalizeTitle(r.title)}`));
-
+  // Upsert every candidate. The database matches both normalized DOI and
+  // normalized title, so candidates within this run and rows from earlier
+  // runs share the same identity and metadata-merging behavior.
   let papersFound = 0;
   const newPaperIds: number[] = [];
-  for (const { source, candidate } of unique) {
-    const key = candidate.doi ? `doi:${candidate.doi}` : `title:${normalizeTitle(candidate.title)}`;
-    if (existingKeys.has(key)) continue;
-    const info = insertStmt.run(
-      interestId,
+  for (const { source, candidate } of allCandidates) {
+    const result = upsertPaper(db, {
+      interest_id: interestId,
       source,
-      candidate.external_id,
-      candidate.doi ?? null,
-      candidate.title,
-      JSON.stringify(candidate.authors),
-      candidate.abstract ?? null,
-      candidate.published_at ?? null,
-      candidate.pdf_url ?? null,
-      candidate.landing_url ?? null
-    );
-    if (info.changes > 0) {
+      external_id: candidate.external_id,
+      doi: candidate.doi,
+      title: candidate.title,
+      authors_json: JSON.stringify(candidate.authors),
+      abstract: candidate.abstract,
+      published_at: candidate.published_at,
+      pdf_url: candidate.pdf_url,
+      landing_url: candidate.landing_url,
+    });
+    if (result.created) {
       papersFound++;
-      const id = Number(info.lastInsertRowid);
-      if (id > 0) newPaperIds.push(id);
-      existingKeys.add(key);
+      newPaperIds.push(result.paper.id);
     }
   }
 
@@ -207,16 +186,5 @@ export async function runPipelineForInterest(
     error: status === 'failed' ? errorSummary ?? 'All sources failed' : undefined,
   };
 }
-
-type PaperCandidateLike = {
-  external_id: string;
-  doi?: string | null;
-  title: string;
-  authors: string[];
-  abstract?: string | null;
-  published_at?: string | null;
-  pdf_url?: string | null;
-  landing_url?: string | null;
-};
 
 export { listPapers };
