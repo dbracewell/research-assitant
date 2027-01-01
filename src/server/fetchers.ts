@@ -1,3 +1,5 @@
+import { normalizeDoi } from '../paper-identity.js';
+
 export type PaperCandidate = {
   external_id: string;
   doi?: string | null;
@@ -24,40 +26,61 @@ export const MAX_PAPERS_PER_SOURCE = Number(process.env.MAX_PAPERS_PER_SOURCE ??
 export const DEFAULT_RECENCY_MONTHS = 24;
 
 /**
- * Parse a publication date in any of the formats our sources emit
- * (ISO 8601 with or without time, or plain YYYY-MM-DD) and return the
- * calendar year, or null when the value is missing or unparsable.
+ * Parse the full publication dates emitted by the sources. A year or month
+ * alone is not enough to make a recency decision, so it is treated as missing
+ * and retained rather than silently dropping a paper.
  */
-export function parsePublishedYear(publishedAt: string | null | undefined): number | null {
+export function parsePublishedDate(publishedAt: string | null | undefined): Date | null {
   if (!publishedAt) return null;
   const trimmed = String(publishedAt).trim();
-  if (trimmed.length < 4) return null;
-  const date = new Date(trimmed);
-  if (!Number.isNaN(date.getTime())) {
-    return date.getUTCFullYear();
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:$|[Tt ]\d)/.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const calendarDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarDate.getUTCFullYear() !== year ||
+    calendarDate.getUTCMonth() !== month - 1 ||
+    calendarDate.getUTCDate() !== day
+  ) {
+    return null;
   }
-  const year = Number(trimmed.slice(0, 4));
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/** Retained for callers that only need a year; recency uses full dates. */
+export function parsePublishedYear(publishedAt: string | null | undefined): number | null {
+  const parsed = parsePublishedDate(publishedAt);
+  if (parsed) return parsed.getUTCFullYear();
+  const yearOnly = publishedAt?.trim().match(/^(\d{4})$/);
+  if (!yearOnly) return null;
+  const year = Number(yearOnly[1]);
   return Number.isInteger(year) && year > 0 ? year : null;
 }
 
 /**
- * Drop candidates whose parsed publication year falls before the most recent
- * `recencyMonths` months, relative to `now`. Candidates without a parsable
- * date are kept: silently dropping papers because a source omitted a field
- * would make searches look empty.
+ * The inclusive UTC cutoff for the established calendar-month window: the
+ * first day of the month N months back. Full dates within that cutoff month
+ * are retained; year-only comparisons are not used.
+ */
+export function recencyCutoff(recencyMonths: number, now = new Date()): Date {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - recencyMonths, 1));
+}
+
+/**
+ * Drop candidates whose full publication date falls before the exact cutoff.
+ * Candidates without a parsable full date are kept: silently dropping papers
+ * because a source omitted a field would make searches look empty.
  */
 export function filterByRecency(candidates: PaperCandidate[], recencyMonths: number, now = new Date()): PaperCandidate[] {
   if (recencyMonths <= 0) return candidates;
-  // The window covers the most recent N calendar months; the cutoff is the
-  // first of the month N months back. A negative month rolls the year back on
-  // its own, so this is correct for every value of N.
-  const cutoff = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - recencyMonths, 1));
-  return candidates.filter(c => {
-    const year = parsePublishedYear(c.published_at);
-    if (year === null) return true;
-    // Year granularity: keep a paper when its year-start is at or after the
-    // cutoff, so a paper from the cutoff month is never dropped.
-    return new Date(Date.UTC(year, 0, 1)) >= cutoff;
+  const cutoff = recencyCutoff(recencyMonths, now);
+  return candidates.filter(candidate => {
+    const published = parsePublishedDate(candidate.published_at);
+    if (published === null) return true;
+    return published >= cutoff;
   });
 }
 
@@ -68,17 +91,18 @@ export class ArxivFetcher implements PaperSourceFetcher {
 
   async fetchPapers(query: string, maxResults: number, recencyMonths: number): Promise<PaperCandidate[]> {
     const now = new Date();
-    // A zero window must not produce an empty date range on the wire; the
-    // pipeline already skips the client-side filter in that case.
-    const months = Math.max(recencyMonths, 1);
-    // The window covers the most recent N calendar months; the cutoff is the
-    // first of the month N months back. With months=1 the range is the previous
-    // month only, so a zero window never produces an empty date range on the wire.
-    const cutoff = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - months, 1));
-    const range = `[${formatArxivDate(cutoff)}0000 TO ${formatArxivDate(now)}2359]`;
-    // Newest first, bounded to the recency window, so a run returns fresh
-    // papers instead of whatever the relevance ranking happens to top.
-    const url = `${this.baseUrl}?search_query=all:${encodeURIComponent(query)}+AND+submittedDate:${encodeURIComponent(range)}&start=0&max_results=${maxResults}&sortBy=submittedDate&sortOrder=descending`;
+    // Zero disables the source-side date restriction as well as the pipeline
+    // filter. Otherwise use the same inclusive full-date cutoff as filtering.
+    const searchQuery = recencyMonths > 0
+      ? `all:${query} AND submittedDate:[${formatArxivDate(recencyCutoff(recencyMonths, now))}0000 TO ${formatArxivDate(now)}2359]`
+      : `all:${query}`;
+    const params = new URLSearchParams();
+    params.set('search_query', searchQuery);
+    params.set('start', '0');
+    params.set('max_results', String(maxResults));
+    params.set('sortBy', 'submittedDate');
+    params.set('sortOrder', 'descending');
+    const url = `${this.baseUrl}?${params.toString()}`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -170,6 +194,44 @@ function formatArxivDate(d: Date): string {
   return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`;
 }
 
+function openAlexFilters(recencyMonths: number, now = new Date()): string {
+  const filters = ['open_access.is_oa:true'];
+  if (recencyMonths > 0) {
+    filters.push(`publication_date:>=${recencyCutoff(recencyMonths, now).toISOString().slice(0, 10)}`);
+  }
+  return filters.join(',');
+}
+
+/** Check a URL without rejecting valid PDF URLs that have query parameters. */
+export function isPdfUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  const url = value.trim();
+  let path = url;
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    path = url.split(/[?#]/, 1)[0];
+  }
+  const lower = path.toLowerCase();
+  return lower.endsWith('.pdf') || url.toLowerCase().includes('arxiv.org/pdf/');
+}
+
+function abstractFromInvertedIndex(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const words: { text: string; position: number }[] = [];
+  for (const [text, positions] of Object.entries(value)) {
+    if (!Array.isArray(positions)) continue;
+    for (const position of positions) {
+      if (typeof position === 'number' && Number.isInteger(position) && position >= 0) {
+        words.push({ text, position });
+      }
+    }
+  }
+  if (words.length === 0) return null;
+  words.sort((left, right) => left.position - right.position);
+  return words.map(word => word.text).join(' ');
+}
+
 export class OpenAlexFetcher implements PaperSourceFetcher {
   source = 'openalex';
   private baseUrl = process.env.OPENALEX_API_URL ?? 'https://api.openalex.org/works';
@@ -179,9 +241,7 @@ export class OpenAlexFetcher implements PaperSourceFetcher {
   async fetchPapers(query: string, maxResults: number, recencyMonths: number): Promise<PaperCandidate[]> {
     const params = new URLSearchParams();
     params.set('search', query);
-    // OpenAlex's publication_year filter accepts a year, a single year on each
-    // side of the range operator, or a comma list (no span syntax).
-    params.set('filter', `open_access.is_oa:true,publication_year:${recentYears(recencyMonths).join(',')}`);
+    params.set('filter', openAlexFilters(recencyMonths));
     params.set('per_page', String(maxResults));
     params.set('mailto', this.mailto);
     // Optional polite pool param
@@ -212,21 +272,22 @@ export class OpenAlexFetcher implements PaperSourceFetcher {
     for (const w of works) {
       const oa = w.open_access;
       if (!oa?.is_oa) continue;
+      // Prefer an actual PDF over a landing page, including when OpenAlex
+      // exposes the PDF on its best/primary location instead of oa_url.
       const oaUrl = oa.oa_url;
-      if (!oaUrl) continue;
-      // Keep only works with a usable open-access PDF URL
-      const isPdf = typeof oaUrl === 'string' && oaUrl.toLowerCase().endsWith('.pdf');
-      if (!isPdf) continue;
+      const alternatePdf = w.best_oa_location?.pdf_url ?? w.primary_location?.pdf_url;
+      const pdfUrl = isPdfUrl(oaUrl) ? oaUrl : isPdfUrl(alternatePdf) ? alternatePdf : null;
+      if (!pdfUrl) continue;
       const authors = (w.authorships ?? []).map((a: any) => a.author?.display_name).filter(Boolean);
       const external_id = w.id?.split('/').pop() ?? w.id ?? '';
       const candidate: PaperCandidate = {
         external_id,
-        doi: w.doi ?? null,
+        doi: normalizeDoi(w.doi),
         title: w.title ?? '',
         authors,
-        abstract: null,
+        abstract: abstractFromInvertedIndex(w.abstract_inverted_index),
         published_at: w.publication_date ?? null,
-        pdf_url: oaUrl,
+        pdf_url: pdfUrl,
         landing_url: w.primary_location?.landing_page_url ?? null,
       };
       candidates.push(candidate);
@@ -237,15 +298,14 @@ export class OpenAlexFetcher implements PaperSourceFetcher {
 
 export class AclAnthologyFetcher implements PaperSourceFetcher {
   source = 'acl_anthology';
-  private baseUrl = process.env.OPENALEX_API_URL ?? 'https://api.openalex.org/works';
+  private baseUrl = process.env.ACL_ANTHOLOGY_API_URL ?? process.env.ACL_API_URL ?? process.env.OPENALEX_API_URL ?? 'https://api.openalex.org/works';
   private timeoutMs = Number(process.env.ACL_TIMEOUT_MS ?? 15000);
   private mailto = process.env.OPENALEX_MAILTO ?? '';
 
   async fetchPapers(query: string, maxResults: number, recencyMonths: number): Promise<PaperCandidate[]> {
     const params = new URLSearchParams();
     params.set('search', query);
-    // Same recency window as OpenAlex: see the year-list note there.
-    params.set('filter', `open_access.is_oa:true,publication_year:${recentYears(recencyMonths).join(',')}`);
+    params.set('filter', openAlexFilters(recencyMonths));
     params.set('per_page', String(maxResults));
     params.set('mailto', this.mailto);
     const url = `${this.baseUrl}?${params.toString()}`;
@@ -283,10 +343,10 @@ export class AclAnthologyFetcher implements PaperSourceFetcher {
       const authors = (w.authorships ?? []).map((a: any) => a.author?.display_name).filter(Boolean);
       const candidate: PaperCandidate = {
         external_id: anthologyId,
-        doi: w.doi ?? null,
+        doi: normalizeDoi(w.doi),
         title: w.title ?? '',
         authors,
-        abstract: null,
+        abstract: abstractFromInvertedIndex(w.abstract_inverted_index),
         published_at: w.publication_date ?? null,
         pdf_url: pdfUrl,
         landing_url: landing,
