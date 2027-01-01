@@ -413,20 +413,100 @@ export function setAnalysisState(
   summary: string | null = null,
   error: string | null = null,
 ): void {
+  if (status === 'analyzed') {
+    if (summary === null) throw new Error('A successful analysis requires a summary');
+    db.prepare(
+      `UPDATE papers SET analysis_status = ?, summary = ?, analysis_error = ? WHERE id = ?`,
+    ).run(status, summary, error, paperId);
+    return;
+  }
+
+  // Pending and failed refreshes must not erase the last successful summary.
   db.prepare(
-    `UPDATE papers SET analysis_status = ?, summary = ?, analysis_error = ? WHERE id = ?`,
-  ).run(status, summary, error, paperId);
+    `UPDATE papers SET analysis_status = ?, analysis_error = ? WHERE id = ?`,
+  ).run(status, error, paperId);
 }
 
-export function replacePaperIdeas(db: Database.Database, paperId: number, ideas: Array<Pick<ResearchIdea, 'title' | 'gap_description' | 'proposed_followup'>>): number {
-  const tx = db.transaction((list: typeof ideas) => {
-    db.prepare(`DELETE FROM research_ideas WHERE paper_id = ?`).run(paperId);
+type ResearchIdeaInput = Pick<ResearchIdea, 'title' | 'gap_description' | 'proposed_followup'>;
+
+function normalizeIdeaText(value: string): string {
+  return value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function sameIdeaContent(left: ResearchIdeaInput, right: ResearchIdeaInput): boolean {
+  return normalizeIdeaText(left.title) === normalizeIdeaText(right.title)
+    && normalizeIdeaText(left.gap_description) === normalizeIdeaText(right.gap_description)
+    && normalizeIdeaText(left.proposed_followup) === normalizeIdeaText(right.proposed_followup);
+}
+
+function sameIdeaAngle(left: ResearchIdeaInput, right: ResearchIdeaInput): boolean {
+  return normalizeIdeaText(left.gap_description) === normalizeIdeaText(right.gap_description)
+    && normalizeIdeaText(left.proposed_followup) === normalizeIdeaText(right.proposed_followup);
+}
+
+function hasProtectedTriage(idea: ResearchIdea): boolean {
+  return idea.starred === 1 || Boolean(idea.note?.trim());
+}
+
+/**
+ * Match exact content first so reordered LLM output cannot swap row identities.
+ * A second pass recognizes a title-only edit by the stable gap/follow-up angle.
+ */
+function matchIdeasForReconciliation(existing: ResearchIdea[], incoming: ResearchIdeaInput[]): Map<number, number> {
+  const matches = new Map<number, number>();
+  const usedExisting = new Set<number>();
+
+  const match = (predicate: (current: ResearchIdea, idea: ResearchIdeaInput) => boolean) => {
+    incoming.forEach((idea, incomingIndex) => {
+      if (matches.has(incomingIndex)) return;
+      const existingIndex = existing.findIndex((current, index) => !usedExisting.has(index) && predicate(current, idea));
+      if (existingIndex === -1) return;
+      matches.set(incomingIndex, existingIndex);
+      usedExisting.add(existingIndex);
+    });
+  };
+
+  match(sameIdeaContent);
+  match(sameIdeaAngle);
+  return matches;
+}
+
+/**
+ * Reconcile a fresh LLM result without replacing row identities or triage.
+ * Exact matches and title-only edits update in place. Protected ideas that are
+ * no longer returned stay untouched; only unprotected stale ideas are removed.
+ */
+export function replacePaperIdeas(db: Database.Database, paperId: number, ideas: ResearchIdeaInput[]): number {
+  const tx = db.transaction((list: ResearchIdeaInput[]) => {
+    const existing = listIdeasForPaper(db, paperId);
+    const matches = matchIdeasForReconciliation(existing, list);
+    const matchedIds = new Set<number>();
+    const update = db.prepare(`
+      UPDATE research_ideas
+      SET title = ?, gap_description = ?, proposed_followup = ?
+      WHERE id = ?
+    `);
     const insert = db.prepare(`
       INSERT INTO research_ideas (paper_id, title, gap_description, proposed_followup, created_at)
       VALUES (?, ?, ?, ?, datetime('now'))
     `);
-    for (const idea of list) {
-      insert.run(paperId, idea.title, idea.gap_description, idea.proposed_followup);
+    const remove = db.prepare(`DELETE FROM research_ideas WHERE id = ?`);
+
+    list.forEach((idea, incomingIndex) => {
+      const existingIndex = matches.get(incomingIndex);
+      if (existingIndex === undefined) {
+        insert.run(paperId, idea.title, idea.gap_description, idea.proposed_followup);
+        return;
+      }
+      const current = existing[existingIndex];
+      matchedIds.add(current.id);
+      update.run(idea.title, idea.gap_description, idea.proposed_followup, current.id);
+    });
+
+    for (const current of existing) {
+      if (!matchedIds.has(current.id) && !hasProtectedTriage(current)) {
+        remove.run(current.id);
+      }
     }
   });
   tx(ideas);

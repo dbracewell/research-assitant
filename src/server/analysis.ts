@@ -147,8 +147,8 @@ export type AnalyzeResult =
 /**
  * Analyze a paper using the configured LLM endpoint. Requires the paper to
  * have extracted full text. Records analysis_status, summary and
- * analysis_error on the paper and replaces its follow-up ideas in
- * research_ideas.
+ * analysis_error on the paper and reconciles its follow-up ideas in
+ * research_ideas without discarding saved triage.
  */
 export async function analyzePaperById(paperId: number, db?: Database.Database): Promise<AnalyzeResult> {
   const database = db ?? getDb();
