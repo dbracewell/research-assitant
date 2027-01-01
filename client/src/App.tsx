@@ -658,10 +658,19 @@ export default function App() {
                                 : 'Analyze'}
                         </button>
                       )}
-                      {p.analysis_status === 'analyzed' && p.summary && (
+                      {(p.summary || paperIdeas.length > 0) && (
                         <div style={{ marginTop: '0.75rem' }}>
-                          <h4 style={{ marginBottom: '0.25rem' }}>Summary</h4>
-                          <p style={{ whiteSpace: 'pre-wrap', margin: '0 0 0.5rem 0' }}>{p.summary}</p>
+                          {p.analysis_status === 'failed' && p.summary && (
+                            <div style={{ color: '#555', fontSize: '0.85rem', marginBottom: '0.5rem' }}>
+                              Showing the last successful analysis.
+                            </div>
+                          )}
+                          {p.summary && (
+                            <>
+                              <h4 style={{ marginBottom: '0.25rem' }}>Summary</h4>
+                              <p style={{ whiteSpace: 'pre-wrap', margin: '0 0 0.5rem 0' }}>{p.summary}</p>
+                            </>
+                          )}
                           <h4 style={{ marginBottom: '0.25rem' }}>Follow-up research gaps</h4>
                           {paperIdeas.length === 0 ? (
                             <div style={{ color: '#777' }}>No ideas stored.</div>
