@@ -46,7 +46,6 @@ type Paper = {
   extraction_status: string | null;
   page_count: number | null;
   word_count: number | null;
-  extracted_text: string | null;
   extraction_error: string | null;
   analysis_status: string | null;
   summary: string | null;
@@ -69,7 +68,51 @@ type ResearchIdea = {
 type IdeaWithPaper = ResearchIdea & {
   paper_title: string;
   pdf_url: string | null;
+  interest_id: number;
+  paper_dismissed: number;
 };
+
+type PaperFilters = {
+  keyword: string;
+  source: 'all' | 'arxiv' | 'openalex' | 'acl_anthology';
+  status: 'all' | 'pending' | 'extracted' | 'analyzed' | 'failed';
+  includeDismissed: boolean;
+};
+
+type IdeaFilters = {
+  keyword: string;
+  starredOnly: boolean;
+};
+
+const emptyPaperFilters: PaperFilters = {
+  keyword: '',
+  source: 'all',
+  status: 'all',
+  includeDismissed: false,
+};
+
+const emptyIdeaFilters: IdeaFilters = {
+  keyword: '',
+  starredOnly: false,
+};
+
+function paperSourceFilter(value: string): PaperFilters['source'] {
+  if (value === 'arxiv' || value === 'openalex' || value === 'acl_anthology') return value;
+  return 'all';
+}
+
+function processingStatusFilter(value: string): PaperFilters['status'] {
+  if (value === 'pending' || value === 'extracted' || value === 'analyzed' || value === 'failed') return value;
+  return 'all';
+}
+
+async function responseError(res: Response, fallback: string): Promise<string> {
+  const data: unknown = await res.json().catch(() => null);
+  if (typeof data === 'object' && data !== null && 'error' in data && typeof data.error === 'string') {
+    return data.error;
+  }
+  return fallback;
+}
 
 type NoteEditorProps = {
   initialNote: string;
@@ -159,8 +202,9 @@ export default function App() {
   const [cronExpr, setCronExpr] = useState('');
   const [cronError, setCronError] = useState<string | null>(null);
   const [savingSchedule, setSavingSchedule] = useState(false);
-  const [ideasStarredOnly, setIdeasStarredOnly] = useState(false);
-  const [showDismissed, setShowDismissed] = useState(false);
+  const [paperFilters, setPaperFilters] = useState<PaperFilters>(emptyPaperFilters);
+  const [ideaFilters, setIdeaFilters] = useState<IdeaFilters>(emptyIdeaFilters);
+  const [listError, setListError] = useState<string | null>(null);
   const [triageError, setTriageError] = useState<string | null>(null);
   const [savingTriageId, setSavingTriageId] = useState<string | null>(null);
   const [noteSavedId, setNoteSavedId] = useState<string | null>(null);
@@ -181,21 +225,43 @@ export default function App() {
     }
   };
 
-  const loadPapers = async (interestId: number, includeDismissed = false) => {
-    const suffix = includeDismissed ? '&includeDismissed=true' : '';
-    const res = await fetch(`/api/papers?interestId=${interestId}${suffix}`);
-    if (res.ok) {
-      setPapers(await res.json());
+  const loadPapers = async (interestId: number, filters: PaperFilters = paperFilters) => {
+    const params = new URLSearchParams({ interestId: String(interestId) });
+    if (filters.keyword.trim()) params.set('keyword', filters.keyword.trim());
+    if (filters.source !== 'all') params.set('source', filters.source);
+    if (filters.status !== 'all') params.set('status', filters.status);
+    if (filters.includeDismissed) params.set('includeDismissed', 'true');
+    setListError(null);
+    try {
+      const res = await fetch(`/api/papers?${params.toString()}`);
+      if (res.ok) {
+        setPapers(await res.json());
+      } else {
+        setPapers([]);
+        setListError(await responseError(res, 'Could not load papers'));
+      }
+    } catch {
+      setPapers([]);
+      setListError('Network error while loading papers');
     }
   };
 
-  const loadIdeas = async (starredOnly = false) => {
-    const suffix = starredOnly ? '?starredOnly=true' : '';
-    const res = await fetch(`/api/ideas${suffix}`);
-    if (res.ok) {
-      setIdeas(await res.json());
-    } else {
+  const loadIdeas = async (interestId: number, filters: IdeaFilters = ideaFilters) => {
+    const params = new URLSearchParams({ interestId: String(interestId) });
+    if (filters.keyword.trim()) params.set('keyword', filters.keyword.trim());
+    if (filters.starredOnly) params.set('starredOnly', 'true');
+    setListError(null);
+    try {
+      const res = await fetch(`/api/ideas?${params.toString()}`);
+      if (res.ok) {
+        setIdeas(await res.json());
+      } else {
+        setIdeas([]);
+        setListError(await responseError(res, 'Could not load ideas'));
+      }
+    } catch {
       setIdeas([]);
+      setListError('Network error while loading ideas');
     }
   };
 
@@ -210,7 +276,6 @@ export default function App() {
 
   useEffect(() => {
     load();
-    loadIdeas();
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -248,20 +313,36 @@ export default function App() {
 
   const handleSelect = async (id: number) => {
     setSelectedId(id);
+    setSelectedPaperId(null);
+    setPaperFilters(emptyPaperFilters);
+    setIdeaFilters(emptyIdeaFilters);
     setRunError(null);
+    setListError(null);
     setTab('papers');
-    await loadPapers(id, showDismissed);
+    await loadPapers(id, emptyPaperFilters);
   };
 
   const handleTab = async (next: 'papers' | 'ideas' | 'runs') => {
     setTab(next);
     setTriageError(null);
-    if (next === 'ideas') {
-      await loadIdeas(ideasStarredOnly);
+    if (next === 'ideas' && selectedId) {
+      await loadIdeas(selectedId, ideaFilters);
     }
     if (next === 'runs' && selectedId) {
       await loadRuns(selectedId);
     }
+  };
+
+  const updatePaperFilters = (patch: Partial<PaperFilters>) => {
+    const next = { ...paperFilters, ...patch };
+    setPaperFilters(next);
+    if (selectedId) void loadPapers(selectedId, next);
+  };
+
+  const updateIdeaFilters = (patch: Partial<IdeaFilters>) => {
+    const next = { ...ideaFilters, ...patch };
+    setIdeaFilters(next);
+    if (selectedId) void loadIdeas(selectedId, next);
   };
 
   const toggleDismissed = async (paper: Paper) => {
@@ -279,7 +360,7 @@ export default function App() {
         setTriageError(data?.error ?? 'Update failed');
         return;
       }
-      await loadPapers(paper.interest_id, showDismissed);
+      await loadPapers(paper.interest_id, paperFilters);
     } catch {
       setTriageError('Network error');
     } finally {
@@ -302,7 +383,7 @@ export default function App() {
         setTriageError(data?.error ?? 'Update failed');
         return;
       }
-      await loadIdeas(ideasStarredOnly);
+      await loadIdeas(idea.interest_id, ideaFilters);
     } catch {
       setTriageError('Network error');
     } finally {
@@ -330,12 +411,12 @@ export default function App() {
         return;
       }
       if (kind === 'paper') {
-        await loadPapers(selectedId, showDismissed);
+        if (selectedId) await loadPapers(selectedId, paperFilters);
         if (selectedPaperId === id) {
           await loadPaperIdeas(id);
         }
-      } else {
-        await loadIdeas(ideasStarredOnly);
+      } else if (selectedId) {
+        await loadIdeas(selectedId, ideaFilters);
       }
       setNoteSavedId(target);
       setTimeout(() => setNoteSavedId((v) => (v === target ? null : v)), 2000);
@@ -383,6 +464,8 @@ export default function App() {
 
   const handleRun = async (id: number) => {
     setSelectedId(id);
+    setPaperFilters(emptyPaperFilters);
+    setIdeaFilters(emptyIdeaFilters);
     setTab('papers');
     setRunning(true);
     setRunError(null);
@@ -399,7 +482,7 @@ export default function App() {
         const msgs = data.warnings.map((w: any) => `${w.source}: ${w.error}`).join('; ');
         setRunError((prev) => `${prev ? prev + ' ' : ''}Source warnings: ${msgs}`);
       }
-      await loadPapers(id, showDismissed);
+      await loadPapers(id, emptyPaperFilters);
     } catch {
       setRunError('Network error');
     } finally {
@@ -431,7 +514,7 @@ export default function App() {
       if (selectedPaperId === paperId) {
         await loadPaperIdeas(paperId);
       }
-      await loadIdeas();
+      if (selectedId) await loadIdeas(selectedId, ideaFilters);
     } catch {}
     finally {
       setAnalyzing(null);
@@ -546,21 +629,50 @@ export default function App() {
           </div>
           {tab === 'papers' ? (
             <>
-              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginBottom: '0.75rem' }}>
+              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap', marginBottom: '0.75rem' }}>
+                <input
+                  aria-label="Paper keyword"
+                  placeholder="Filter papers by keyword"
+                  value={paperFilters.keyword}
+                  onChange={(e) => updatePaperFilters({ keyword: e.target.value })}
+                />
+                <select
+                  aria-label="Paper source"
+                  value={paperFilters.source}
+                  onChange={(e) => updatePaperFilters({ source: paperSourceFilter(e.target.value) })}
+                >
+                  <option value="all">All sources</option>
+                  <option value="arxiv">arXiv</option>
+                  <option value="openalex">OpenAlex</option>
+                  <option value="acl_anthology">ACL Anthology</option>
+                </select>
+                <select
+                  aria-label="Processing status"
+                  value={paperFilters.status}
+                  onChange={(e) => updatePaperFilters({ status: processingStatusFilter(e.target.value) })}
+                >
+                  <option value="all">All processing statuses</option>
+                  <option value="pending">Pending</option>
+                  <option value="extracted">Extracted</option>
+                  <option value="analyzed">Analyzed</option>
+                  <option value="failed">Failed</option>
+                </select>
                 <label style={{ fontSize: '0.9rem' }}>
                   <input
                     type="checkbox"
-                    checked={showDismissed}
-                    onChange={(e) => {
-                      setShowDismissed(e.target.checked);
-                      if (selectedId) {
-                        loadPapers(selectedId, e.target.checked);
-                      }
-                    }}
+                    checked={paperFilters.includeDismissed}
+                    onChange={(e) => updatePaperFilters({ includeDismissed: e.target.checked })}
                   />{' '}
                   Show dismissed
                 </label>
+                {(paperFilters.keyword || paperFilters.source !== 'all' || paperFilters.status !== 'all' || paperFilters.includeDismissed) && (
+                  <button onClick={() => {
+                    setPaperFilters(emptyPaperFilters);
+                    if (selectedId) void loadPapers(selectedId, emptyPaperFilters);
+                  }}>Clear filters</button>
+                )}
                 {triageError && <span style={{ color: 'red', fontSize: '0.85rem' }}>{triageError}</span>}
+                {listError && <div role="alert" style={{ color: 'red', width: '100%' }}>{listError}</div>}
               </div>
               <ul>
                 {papers.filter(p => p.interest_id === selectedId).map(p => (
@@ -599,7 +711,13 @@ export default function App() {
                   </li>
                 ))}
               </ul>
-              {papers.filter(p => p.interest_id === selectedId).length === 0 && <div>No papers yet.</div>}
+              {papers.filter(p => p.interest_id === selectedId).length === 0 && !listError && (
+                <div>
+                  {paperFilters.keyword || paperFilters.source !== 'all' || paperFilters.status !== 'all' || paperFilters.includeDismissed
+                    ? 'No papers match the current filters.'
+                    : 'No papers yet. Run a search to discover papers.'}
+                </div>
+              )}
               {selectedPaperId && (() => {
                 const p = papers.find(pp => pp.id === selectedPaperId);
                 if (!p) return null;
@@ -619,14 +737,6 @@ export default function App() {
                         <button onClick={() => handleRetryExtraction(p.id)} disabled={extracting === p.id}>
                           {extracting === p.id ? 'Retrying...' : 'Retry Extraction'}
                         </button>
-                      )}
-                      {p.extraction_status === 'extracted' && p.extracted_text && (
-                        <details>
-                          <summary>Extracted text preview</summary>
-                          <pre style={{ whiteSpace: 'pre-wrap', maxHeight: '300px', overflow: 'auto', background: '#f7f7f7', padding: '0.5rem', borderRadius: '4px' }}>
-                            {p.extracted_text.slice(0, 2000)}
-                          </pre>
-                        </details>
                       )}
                       {p.extraction_status === 'pending' && <div>Extraction pending...</div>}
                       {p.extraction_status === null && (
@@ -742,24 +852,34 @@ export default function App() {
             </div>
           ) : (
             <div>
-              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginBottom: '0.75rem' }}>
+              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap', marginBottom: '0.75rem' }}>
+                <input
+                  aria-label="Idea keyword"
+                  placeholder="Filter ideas by keyword"
+                  value={ideaFilters.keyword}
+                  onChange={(e) => updateIdeaFilters({ keyword: e.target.value })}
+                />
                 <label style={{ fontSize: '0.9rem' }}>
                   <input
                     type="checkbox"
-                    checked={ideasStarredOnly}
-                    onChange={(e) => {
-                      setIdeasStarredOnly(e.target.checked);
-                      loadIdeas(e.target.checked);
-                    }}
+                    checked={ideaFilters.starredOnly}
+                    onChange={(e) => updateIdeaFilters({ starredOnly: e.target.checked })}
                   />{' '}
                   Starred only
                 </label>
+                {(ideaFilters.keyword || ideaFilters.starredOnly) && (
+                  <button onClick={() => {
+                    setIdeaFilters(emptyIdeaFilters);
+                    if (selectedId) void loadIdeas(selectedId, emptyIdeaFilters);
+                  }}>Clear filters</button>
+                )}
                 {triageError && <span style={{ color: 'red', fontSize: '0.85rem' }}>{triageError}</span>}
+                {listError && <div role="alert" style={{ color: 'red', width: '100%' }}>{listError}</div>}
               </div>
-              {ideas.length === 0 && (
+              {ideas.length === 0 && !listError && (
                 <div>
-                  {ideasStarredOnly
-                    ? 'No starred ideas yet.'
+                  {ideaFilters.keyword || ideaFilters.starredOnly
+                    ? 'No ideas match the current filters.'
                     : 'No follow-up ideas yet. Analyze a paper to generate some.'}
                 </div>
               )}
