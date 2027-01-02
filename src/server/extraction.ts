@@ -1,9 +1,11 @@
 import { PDFParse } from 'pdf-parse';
 import Database from 'better-sqlite3';
-import { getDb } from '../db/index.js';
+import { getDb, type ExtractedPage } from '../db/index.js';
 
 export const PDF_DOWNLOAD_TIMEOUT_MS = Number(process.env.PDF_DOWNLOAD_TIMEOUT_MS ?? 30000);
 export const PDF_MAX_SIZE_BYTES = Number(process.env.PDF_MAX_SIZE_BYTES ?? 25 * 1024 * 1024);
+// Kept as a compatibility export for callers that used the old text budget.
+// PDF extraction itself no longer applies this limit.
 export const MAX_EXTRACTED_CHARS = Number(process.env.MAX_EXTRACTED_CHARS ?? 120000);
 
 export type ExtractionResult = {
@@ -11,8 +13,23 @@ export type ExtractionResult = {
   pageCount?: number;
   wordCount?: number;
   text?: string;
+  pages?: ExtractedPage[];
   error?: string;
 };
+
+export type ExtractedPdf = {
+  text: string;
+  pages: ExtractedPage[];
+  pageCount: number;
+  wordCount: number;
+};
+
+export class PDFExtractionError extends Error {
+  constructor(message: string) {
+    super(`PDF extraction failed: ${message}`);
+    this.name = 'PDFExtractionError';
+  }
+}
 
 export function normalizeText(raw: string): string {
   // Remove null bytes
@@ -32,6 +49,42 @@ export function truncateText(s: string, maxChars: number): string {
   const cut = s.slice(0, maxChars);
   const lastSpace = cut.lastIndexOf(' ');
   return (lastSpace > 0 ? cut.slice(0, lastSpace) : cut) + '…';
+}
+
+/** Normalize each parser page independently so page boundaries survive. */
+export function normalizeExtractedPages(
+  rawPages: Array<{ num: number; text: string }>,
+): ExtractedPage[] {
+  return rawPages.map(page => ({
+    page: page.num,
+    text: normalizeText(page.text),
+  }));
+}
+
+/** Add stable page markers to the internal, complete analysis text. */
+export function formatExtractedText(pages: ExtractedPage[]): string {
+  return pages
+    .map(page => `--- Page ${page.page} ---\n${page.text}`)
+    .join('\n\n')
+    .trim();
+}
+
+export function countWords(text: string): number {
+  return text.split(/\s+/).filter(Boolean).length;
+}
+
+export function countExtractedWords(pages: ExtractedPage[]): number {
+  return pages.reduce((total, page) => total + countWords(page.text), 0);
+}
+
+/**
+ * A page full of punctuation or replacement characters is not useful paper
+ * text. Image-only scans commonly take this path because PDF.js returns no
+ * text items for their rasterized pages.
+ */
+export function hasReadableExtractedText(pages: ExtractedPage[]): boolean {
+  const text = pages.map(page => page.text).join(' ');
+  return /[\p{L}\p{N}]/u.test(text) && countExtractedWords(pages) > 0;
 }
 
 // Node's undici reports proxy-tunnel refusals as a bare "fetch failed"
@@ -111,7 +164,7 @@ export async function downloadPdf(url: string): Promise<Buffer> {
     }
     // Basic PDF magic check
     if (buffer.length < 4 || buffer.toString('ascii', 0, 4) !== '%PDF') {
-      throw new Error('Downloaded file is not a PDF');
+      throw new PDFExtractionError('downloaded file is not a PDF');
     }
     return buffer;
   } finally {
@@ -119,22 +172,47 @@ export async function downloadPdf(url: string): Promise<Buffer> {
   }
 }
 
-export async function extractPdfBuffer(buffer: Buffer): Promise<{ text: string; pageCount: number }> {
-  const parser = new PDFParse({ data: buffer });
-  const textResult = await parser.getText();
-  const rawText = typeof textResult.text === 'string' ? textResult.text : '';
-  const normalized = normalizeText(rawText);
-  const truncated = truncateText(normalized, MAX_EXTRACTED_CHARS);
-  // PDFParse provides page count via getInfo
-  let pageCount = 0;
+export async function extractPdfBuffer(buffer: Buffer): Promise<ExtractedPdf> {
+  let parser: PDFParse | undefined;
   try {
-    const info = await parser.getInfo();
-    pageCount = info.total ?? 0;
-  } catch {
-    // fallback
-    pageCount = 0;
+    parser = new PDFParse({ data: buffer });
+    // Ask for the parser's page-level result rather than relying on its
+    // concatenated text. An empty pageJoiner prevents duplicate markers.
+    const textResult = await parser.getText({ pageJoiner: '' });
+    const pageCount = textResult.total;
+    if (pageCount <= 0 || textResult.pages.length !== pageCount) {
+      throw new PDFExtractionError('no pages could be extracted');
+    }
+
+    const pages = normalizeExtractedPages(textResult.pages);
+    if (!hasReadableExtractedText(pages)) {
+      throw new PDFExtractionError(
+        'no readable text was extracted (the PDF may be empty, garbled, or scanned/image-only)',
+      );
+    }
+
+    return {
+      // Do not apply MAX_EXTRACTED_CHARS here: later experiments, limitations,
+      // and conclusions must remain available to analysis.
+      text: formatExtractedText(pages),
+      pages,
+      pageCount,
+      wordCount: countExtractedWords(pages),
+    };
+  } catch (cause) {
+    if (cause instanceof PDFExtractionError) throw cause;
+    const detail = fetchErrorMessage(cause, 'unknown parser error');
+    throw new PDFExtractionError(`invalid or corrupt PDF (${detail})`);
+  } finally {
+    if (parser) {
+      try {
+        await parser.destroy();
+      } catch {
+        // The extraction result or its specific error is more useful than a
+        // cleanup failure after the parser has finished.
+      }
+    }
   }
-  return { text: truncated, pageCount };
 }
 
 export async function extractPaperById(paperId: number, db?: Database.Database): Promise<ExtractionResult> {
@@ -144,24 +222,40 @@ export async function extractPaperById(paperId: number, db?: Database.Database):
     return { success: false, error: 'Paper not found' };
   }
   if (!paper.pdf_url) {
-    database.prepare(`UPDATE papers SET extraction_status = ?, extraction_error = ? WHERE id = ?`).run('failed', 'No PDF URL', paperId);
+    database.prepare(`
+      UPDATE papers
+      SET extraction_status = ?, extraction_error = ?, extracted_text = NULL,
+          extracted_pages_json = NULL, page_count = NULL, word_count = NULL
+      WHERE id = ?
+    `).run('failed', 'No PDF URL', paperId);
     return { success: false, error: 'No PDF URL' };
   }
-  // Mark as pending
-  database.prepare(`UPDATE papers SET extraction_status = ?, extraction_error = NULL WHERE id = ?`).run('pending', paperId);
+  // A retry starts with no stale text. In particular, a failed download must
+  // not leave an older extraction available to the analysis endpoint.
+  database.prepare(`
+    UPDATE papers
+    SET extraction_status = ?, extraction_error = NULL, extracted_text = NULL,
+        extracted_pages_json = NULL, page_count = NULL, word_count = NULL
+    WHERE id = ?
+  `).run('pending', paperId);
   try {
     const buffer = await downloadPdf(paper.pdf_url);
-    const { text, pageCount } = await extractPdfBuffer(buffer);
-    const wordCount = text.split(/\s+/).filter(Boolean).length;
+    const { text, pages, pageCount, wordCount } = await extractPdfBuffer(buffer);
     database.prepare(`
-      UPDATE papers 
-      SET extraction_status = ?, page_count = ?, word_count = ?, extracted_text = ?, extraction_error = NULL
+      UPDATE papers
+      SET extraction_status = ?, page_count = ?, word_count = ?, extracted_text = ?,
+          extracted_pages_json = ?, extraction_error = NULL
       WHERE id = ?
-    `).run('extracted', pageCount, wordCount, text, paperId);
-    return { success: true, pageCount, wordCount, text };
+    `).run('extracted', pageCount, wordCount, text, JSON.stringify(pages), paperId);
+    return { success: true, pageCount, wordCount, text, pages };
   } catch (err) {
     const msg = fetchErrorMessage(err, 'Unknown error');
-    database.prepare(`UPDATE papers SET extraction_status = ?, extraction_error = ? WHERE id = ?`).run('failed', msg, paperId);
+    database.prepare(`
+      UPDATE papers
+      SET extraction_status = ?, extraction_error = ?, extracted_text = NULL,
+          extracted_pages_json = NULL, page_count = NULL, word_count = NULL
+      WHERE id = ?
+    `).run('failed', msg, paperId);
     return { success: false, error: msg };
   }
 }

@@ -587,6 +587,35 @@ textarea {
   margin-top: 0.65rem;
 }
 
+.extraction-preview {
+  margin-top: 0.75rem;
+}
+
+.extraction-preview summary {
+  cursor: pointer;
+  color: #124f85;
+  font-weight: 650;
+}
+
+.extraction-preview__pages {
+  display: grid;
+  gap: 0.65rem;
+  margin: 0.75rem 0 0;
+  padding-left: 1.5rem;
+}
+
+.extraction-preview__pages li {
+  min-width: 0;
+  padding: 0.55rem;
+  border: 1px solid #e4eaf0;
+  border-radius: 0.35rem;
+  background: #f8fafc;
+}
+
+.extraction-preview__pages p {
+  margin-top: 0.35rem;
+}
+
 .status-grid,
 .run-metrics {
   display: grid;

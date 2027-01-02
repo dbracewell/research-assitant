@@ -57,6 +57,19 @@ describe('analysis refresh persistence', () => {
     db.close();
   });
 
+  it('never analyzes from an abstract or stale text after extraction fails', async () => {
+    db.prepare(`UPDATE papers SET extraction_status = 'failed', abstract = 'Abstract only' WHERE id = ?`)
+      .run(paperId);
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await analyzePaperById(paperId, db);
+
+    expect(result.kind).toBe('failed');
+    if (result.kind === 'failed') expect(result.error).toContain('extraction must succeed');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('keeps the same starred and noted idea after a successful refresh', async () => {
     const before = listIdeasForPaper(db, paperId);
     updateIdeaTriage(db, before[0].id, { starred: true, note: 'Promising follow-up' });

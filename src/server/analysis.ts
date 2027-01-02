@@ -4,6 +4,8 @@ import { getDb, getPaperById, setAnalysisState, replacePaperIdeas } from '../db/
 import { fetchErrorMessage } from './extraction.js';
 
 export const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS ?? 120000);
+// Retained for compatibility. Full text is used unless a caller explicitly
+// supplies maxTextChars or sets LLM_PROMPT_MAX_CHARS as an opt-in budget.
 export const LLM_PROMPT_MAX_CHARS = Number(process.env.LLM_PROMPT_MAX_CHARS ?? 120000);
 
 export const LLM_CONFIG = {
@@ -74,16 +76,19 @@ export type BuildPromptOptions = {
 
 /**
  * Build the chat-completions message content for a paper analysis.
- * The extracted full-PDF text is truncated to the configured character budget
- * (LLM_PROMPT_MAX_CHARS by default) so the prompt stays within context limits.
+ * Full extracted text is included by default. An explicit maxTextChars budget
+ * is available for callers that need to bound a prompt, but the old front-only
+ * default would silently discard experiments, limitations, and conclusions.
  */
 export function buildAnalysisPrompt(
   input: AnalysisInput,
   options: BuildPromptOptions = {},
 ): string {
-  const maxTextChars = options.maxTextChars ?? LLM_PROMPT_MAX_CHARS;
+  const maxTextChars = options.maxTextChars ?? (
+    process.env.LLM_PROMPT_MAX_CHARS === undefined ? undefined : LLM_PROMPT_MAX_CHARS
+  );
   let text = input.extractedText;
-  if (text.length > maxTextChars) {
+  if (maxTextChars !== undefined && Number.isFinite(maxTextChars) && text.length > maxTextChars) {
     const cut = text.slice(0, maxTextChars);
     const lastSpace = cut.lastIndexOf(' ');
     text = (lastSpace > 0 ? cut.slice(0, lastSpace) : cut) + '…';
@@ -156,9 +161,12 @@ export async function analyzePaperById(paperId: number, db?: Database.Database):
   if (!paper) {
     return { kind: 'failed', error: 'Paper not found' };
   }
-  if (!paper.extracted_text || paper.extracted_text.trim() === '') {
-    setAnalysisState(database, paperId, 'failed', null, 'Extracted full text is required before analysis. Run extraction first.');
-    return { kind: 'failed', error: 'No extracted full text for this paper yet' };
+  if (paper.extraction_status !== 'extracted' || !paper.extracted_text?.trim()) {
+    const message = paper.extraction_status === 'failed'
+      ? 'PDF extraction must succeed before analysis. Run extraction again.'
+      : 'Extracted full text is required before analysis. Run extraction first.';
+    setAnalysisState(database, paperId, 'failed', null, message);
+    return { kind: 'failed', error: message };
   }
   setAnalysisState(database, paperId, 'pending');
   try {
