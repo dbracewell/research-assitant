@@ -2,4 +2,4 @@
 
 ## Lint
 
-`npm run lint` remains unavailable until an ESLint configuration is supplied. ESLint 9 looks for `eslint.config.js`, `eslint.config.mjs`, or `eslint.config.cjs`; without one, it exits with a clear missing-configuration error.
+Run `npm run lint` to check the project with the ESLint 9 flat configuration in `eslint.config.js`. The configuration covers JavaScript and TypeScript/TSX and ignores generated output and local verification files.

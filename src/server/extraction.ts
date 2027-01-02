@@ -129,7 +129,7 @@ export async function extractPdfBuffer(buffer: Buffer): Promise<{ text: string; 
   let pageCount = 0;
   try {
     const info = await parser.getInfo();
-    pageCount = (info as any).total ?? 0;
+    pageCount = info.total ?? 0;
   } catch {
     // fallback
     pageCount = 0;
@@ -139,7 +139,7 @@ export async function extractPdfBuffer(buffer: Buffer): Promise<{ text: string; 
 
 export async function extractPaperById(paperId: number, db?: Database.Database): Promise<ExtractionResult> {
   const database = db ?? getDb();
-  const paper = database.prepare(`SELECT id, pdf_url, extraction_status FROM papers WHERE id = ?`).get(paperId) as any;
+  const paper = database.prepare(`SELECT id, pdf_url, extraction_status FROM papers WHERE id = ?`).get(paperId) as { pdf_url: string | null } | undefined;
   if (!paper) {
     return { success: false, error: 'Paper not found' };
   }
