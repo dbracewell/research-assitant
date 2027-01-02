@@ -213,7 +213,9 @@ function formatArxivDate(d: Date): string {
 function openAlexFilters(recencyMonths: number, now = new Date()): string {
   const filters = ['open_access.is_oa:true'];
   if (recencyMonths > 0) {
-    filters.push(`publication_date:>=${recencyCutoff(recencyMonths, now).toISOString().slice(0, 10)}`);
+    // OpenAlex rejects `publication_date:>=...` with a 400: it only knows the
+    // strict < and > operators. from_publication_date is the inclusive bound.
+    filters.push(`from_publication_date:${recencyCutoff(recencyMonths, now).toISOString().slice(0, 10)}`);
   }
   return filters.join(',');
 }

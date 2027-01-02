@@ -294,7 +294,9 @@ describe('OpenAlexFetcher recency query', () => {
     const undatedFilter = new URL(fetches[1]).searchParams.get('filter') ?? '';
     const expectedDate = recencyCutoff(24, new Date()).toISOString().slice(0, 10);
     expect(datedFilter).toContain('open_access.is_oa:true');
-    expect(datedFilter).toContain(`publication_date:>=${expectedDate}`);
+    expect(datedFilter).toContain(`from_publication_date:${expectedDate}`);
+    // OpenAlex answers 400 to a >= operator on a date.
+    expect(datedFilter).not.toContain('>=');
     expect(datedFilter).not.toContain('publication_year:');
     expect(undatedFilter).toBe('open_access.is_oa:true');
     expect(undatedFilter).not.toContain('publication_date');
@@ -315,7 +317,7 @@ describe('AclAnthologyFetcher recency query', () => {
     expect(fetches).toHaveLength(2);
     const datedFilter = new URL(fetches[0]).searchParams.get('filter') ?? '';
     const undatedFilter = new URL(fetches[1]).searchParams.get('filter') ?? '';
-    expect(datedFilter).toContain(`publication_date:>=${recencyCutoff(24, new Date()).toISOString().slice(0, 10)}`);
+    expect(datedFilter).toContain(`from_publication_date:${recencyCutoff(24, new Date()).toISOString().slice(0, 10)}`);
     expect(datedFilter).toContain(`primary_location.source.id:${ACL_ANTHOLOGY_SOURCE_ID}`);
     expect(undatedFilter).toBe(`open_access.is_oa:true,primary_location.source.id:${ACL_ANTHOLOGY_SOURCE_ID}`);
     expect(undatedFilter).not.toContain('publication_date');
