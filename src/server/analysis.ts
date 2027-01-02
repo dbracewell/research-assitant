@@ -10,6 +10,7 @@ import {
 } from '../db/index.js';
 import { fetchErrorMessage } from './extraction.js';
 import { parsePageMarkers, selectAnalysisContext } from './analysis-context.js';
+import { findPageQuote } from './evidence-quote.js';
 
 export { parsePageMarkers, selectAnalysisContext } from './analysis-context.js';
 
@@ -80,21 +81,26 @@ export function parseLlmAnalysis(raw: string, pages?: ExtractedPage[]): LlmAnaly
     const path = issue?.path?.length ? `${issue.path.join('.')}: ` : '';
     throw new Error(`Invalid LLM response: ${path}${issue?.message ?? 'failed validation'}`);
   }
-  if (pages) validateAnalysisEvidence(parsed.data, pages);
-  return parsed.data;
+  return pages ? groundAnalysisEvidence(parsed.data, pages) : parsed.data;
 }
 
-/** Validate every quote against the complete stored text of its claimed page. */
-export function validateAnalysisEvidence(analysis: LlmAnalysis, pages: ExtractedPage[]): void {
-  analysis.ideas.forEach((idea, index) => {
+/**
+ * Check every quote against the complete stored text of its claimed page, and
+ * replace it with the page's own wording so stored evidence stays verbatim.
+ */
+export function groundAnalysisEvidence(analysis: LlmAnalysis, pages: ExtractedPage[]): LlmAnalysis {
+  const ideas = analysis.ideas.map((idea, index) => {
     const page = pages.find(candidate => candidate.page === idea.evidence.page);
     if (!page) {
       throw new Error(`Invalid LLM response: idea ${index + 1} cites page ${idea.evidence.page}, which is not in the extracted PDF`);
     }
-    if (!page.text.includes(idea.evidence.quote)) {
+    const quote = findPageQuote(page.text, idea.evidence.quote);
+    if (quote === null) {
       throw new Error(`Invalid LLM response: idea ${index + 1} evidence quote is not an exact quote from page ${idea.evidence.page}`);
     }
+    return { ...idea, evidence: { ...idea.evidence, quote } };
   });
+  return { ...analysis, ideas };
 }
 
 export type AnalysisInput = {
