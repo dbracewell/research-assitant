@@ -56,10 +56,13 @@ export function getDb(): Database.Database {
       pdfs_extracted INTEGER NOT NULL DEFAULT 0,
       papers_analyzed INTEGER NOT NULL DEFAULT 0,
       error_summary TEXT,
+      warnings_json TEXT,
       started_at TEXT NOT NULL,
       finished_at TEXT
     );
   `);
+  // Source warnings are kept with the run so scheduled runs are visible too.
+  try { db.exec(`ALTER TABLE runs ADD COLUMN warnings_json TEXT`); } catch {}
   db.exec(`
     CREATE TABLE IF NOT EXISTS papers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -565,6 +568,11 @@ export type RunTrigger = 'scheduled' | 'manual';
 
 export type RunStatus = 'running' | 'completed' | 'failed';
 
+export type RunWarning = {
+  source: string;
+  error: string;
+};
+
 export type Run = {
   id: number;
   interest_id: number;
@@ -574,20 +582,75 @@ export type Run = {
   pdfs_extracted: number;
   papers_analyzed: number;
   error_summary: string | null;
+  warnings: RunWarning[];
   started_at: string;
   finished_at: string | null;
 };
+
+type RunRow = Omit<Run, 'warnings'> & { warnings_json: string | null };
+
+const RUN_COLUMNS = `id, interest_id, trigger, status, papers_found, pdfs_extracted, papers_analyzed, error_summary, warnings_json, started_at, finished_at`;
+
+function isRunWarning(value: unknown): value is RunWarning {
+  if (typeof value !== 'object' || value === null) return false;
+  const entries = Object.entries(value);
+  const source = entries.find(([key]) => key === 'source')?.[1];
+  const error = entries.find(([key]) => key === 'error')?.[1];
+  return typeof source === 'string' && typeof error === 'string';
+}
+
+function parseRunWarnings(raw: string | null): RunWarning[] {
+  if (!raw) return [];
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!Array.isArray(value)) return [];
+    return value.filter(isRunWarning).map(warning => ({ source: warning.source, error: warning.error }));
+  } catch {
+    return [];
+  }
+}
+
+function toRun(row: RunRow): Run {
+  const { warnings_json, ...run } = row;
+  return { ...run, warnings: parseRunWarnings(warnings_json) };
+}
 
 export function createRun(
   db: Database.Database,
   data: { interest_id: number; trigger: RunTrigger },
 ): number {
   const stmt = db.prepare(`
-    INSERT INTO runs (interest_id, trigger, status, papers_found, pdfs_extracted, papers_analyzed, error_summary, started_at, finished_at)
-    VALUES (?, ?, 'running', 0, 0, 0, NULL, datetime('now'), NULL)
+    INSERT INTO runs (interest_id, trigger, status, papers_found, pdfs_extracted, papers_analyzed, error_summary, warnings_json, started_at, finished_at)
+    VALUES (?, ?, 'running', 0, 0, 0, NULL, '[]', datetime('now'), NULL)
   `);
   const info = stmt.run(data.interest_id, data.trigger);
   return Number(info.lastInsertRowid);
+}
+
+export function updateRunProgress(
+  db: Database.Database,
+  runId: number,
+  result: {
+    papersFound: number;
+    pdfsExtracted: number;
+    papersAnalyzed: number;
+    warnings: RunWarning[];
+    errorSummary: string | null;
+  },
+): void {
+  const stmt = db.prepare(`
+    UPDATE runs
+    SET papers_found = ?, pdfs_extracted = ?, papers_analyzed = ?, warnings_json = ?, error_summary = ?
+    WHERE id = ?
+  `);
+  stmt.run(
+    result.papersFound,
+    result.pdfsExtracted,
+    result.papersAnalyzed,
+    JSON.stringify(result.warnings),
+    result.errorSummary,
+    runId,
+  );
 }
 
 export function finishRun(
@@ -599,28 +662,48 @@ export function finishRun(
     pdfs_extracted: number;
     papers_analyzed: number;
     error_summary: string | null;
+    warnings?: RunWarning[];
   },
 ): void {
   const stmt = db.prepare(`
-    UPDATE runs SET status = ?, papers_found = ?, pdfs_extracted = ?, papers_analyzed = ?, error_summary = ?, finished_at = datetime('now') WHERE id = ?
+    UPDATE runs
+    SET status = ?, papers_found = ?, pdfs_extracted = ?, papers_analyzed = ?, error_summary = ?,
+        warnings_json = COALESCE(?, warnings_json), finished_at = datetime('now')
+    WHERE id = ?
   `);
-  stmt.run(result.status, result.papers_found, result.pdfs_extracted, result.papers_analyzed, result.error_summary, runId);
+  stmt.run(
+    result.status,
+    result.papers_found,
+    result.pdfs_extracted,
+    result.papers_analyzed,
+    result.error_summary,
+    result.warnings === undefined ? null : JSON.stringify(result.warnings),
+    runId,
+  );
+}
+
+export function getRunById(db: Database.Database, runId: number): Run | undefined {
+  const stmt = db.prepare(`SELECT ${RUN_COLUMNS} FROM runs WHERE id = ?`);
+  const row = stmt.get(runId) as unknown as RunRow | undefined;
+  return row ? toRun(row) : undefined;
 }
 
 export function listRuns(db: Database.Database, interestId?: number, limit = 100): Run[] {
-  const base = `SELECT id, interest_id, trigger, status, papers_found, pdfs_extracted, papers_analyzed, error_summary, started_at, finished_at FROM runs`;
+  const base = `SELECT ${RUN_COLUMNS} FROM runs`;
   if (interestId != null) {
     const stmt = db.prepare(`${base} WHERE interest_id = ? ORDER BY started_at DESC, id DESC LIMIT ?`);
-    return stmt.all(interestId, limit) as unknown as Run[];
+    const rows = stmt.all(interestId, limit) as unknown as RunRow[];
+    return rows.map(toRun);
   }
   const stmt = db.prepare(`${base} ORDER BY started_at DESC, id DESC LIMIT ?`);
-  return stmt.all(limit) as unknown as Run[];
+  const rows = stmt.all(limit) as unknown as RunRow[];
+  return rows.map(toRun);
 }
 
 export function getActiveRunForInterest(db: Database.Database, interestId: number): Run | undefined {
-  const stmt = db.prepare(`SELECT id, interest_id, trigger, status, papers_found, pdfs_extracted, papers_analyzed, error_summary, started_at, finished_at FROM runs WHERE interest_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1`);
-  const row = stmt.get(interestId) as unknown as Run | undefined;
-  return row ?? undefined;
+  const stmt = db.prepare(`SELECT ${RUN_COLUMNS} FROM runs WHERE interest_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1`);
+  const row = stmt.get(interestId) as unknown as RunRow | undefined;
+  return row ? toRun(row) : undefined;
 }
 
 export function deleteRunsForInterest(db: Database.Database, interestId: number): void {

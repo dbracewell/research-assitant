@@ -657,6 +657,26 @@ textarea {
   content: "✓ ";
 }
 
+.run-warning {
+  margin: 0.65rem 0;
+  padding: 0.6rem;
+  border: 1px solid #b7791f;
+  border-radius: 0.35rem;
+  background: #fffaf0;
+  color: #7b4d12;
+  overflow-wrap: anywhere;
+}
+
+.run-progress {
+  color: #52606d;
+  font-size: 0.85rem;
+  font-weight: 650;
+}
+
+.active-run {
+  margin: 0.75rem 0;
+}
+
 .state {
   display: flex;
   flex-wrap: wrap;

@@ -67,9 +67,7 @@ export class InterestScheduler {
     const job = new Cron(expression, {
       protect: true,
       catch: true,
-    }, () => {
-      return runWithLock(`interest:${interest.id}`, () => this.runFn(interest.id));
-    });
+    }, () => this.runFn(interest.id));
     this.jobs.set(interest.id, job);
   }
 
