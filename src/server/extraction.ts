@@ -217,7 +217,7 @@ export async function extractPdfBuffer(buffer: Buffer): Promise<ExtractedPdf> {
 
 export async function extractPaperById(paperId: number, db?: Database.Database): Promise<ExtractionResult> {
   const database = db ?? getDb();
-  const paper = database.prepare(`SELECT id, pdf_url, extraction_status FROM papers WHERE id = ?`).get(paperId) as any;
+  const paper = database.prepare(`SELECT id, pdf_url, extraction_status FROM papers WHERE id = ?`).get(paperId) as { pdf_url: string | null } | undefined;
   if (!paper) {
     return { success: false, error: 'Paper not found' };
   }

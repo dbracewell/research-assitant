@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { getDb, createInterest, listInterests, deleteInterest, type InterestCreate, createPaper, listPapers, replacePaperIdeas, updateIdeaTriage, updatePaperTriage, listAllIdeas } from './db/index.js';
-import Database from 'better-sqlite3';
+import { z } from 'zod';
+import { getDb, createInterest, listInterests, deleteInterest, createPaper, listPapers, replacePaperIdeas, updateIdeaTriage, updatePaperTriage, listAllIdeas } from './db/index.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import type { Database as DBType } from 'better-sqlite3';
+
+const IdeaRowSchema = z.object({ id: z.number() });
+const TableInfoRowSchema = z.object({ name: z.string() });
 
 describe('Research interests persistence', () => {
   let dbPath: string;
@@ -165,7 +168,10 @@ describe('Triage persistence', () => {
     replacePaperIdeas(db, paperId, [
       { title: 'Idea One', gap_description: 'gap', proposed_followup: 'follow' },
     ]);
-    ideaId = db.prepare(`SELECT id FROM research_ideas WHERE paper_id = ?`).get(paperId).id as number;
+    const idea = IdeaRowSchema.parse(
+      db.prepare(`SELECT id FROM research_ideas WHERE paper_id = ?`).get(paperId),
+    );
+    ideaId = idea.id;
   });
 
   it('toggles paper dismissed and stores a note', () => {
@@ -221,5 +227,7 @@ describe('Triage persistence', () => {
 });
 
 function reopenColumns(db: DBType, table: string): string[] {
-  return db.prepare(`PRAGMA table_info(${table})`).all().map((col: { name: string }) => col.name);
+  return db.prepare(`PRAGMA table_info(${table})`)
+    .all()
+    .map(col => TableInfoRowSchema.parse(col).name);
 }
