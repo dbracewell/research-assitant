@@ -1,12 +1,12 @@
 import { Hono } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
-import { getDb, createInterest, listInterests, deleteInterestWithRuns, listPapers, getInterestById, updateInterest, listIdeasForPaper, listAllIdeas, listRuns, updateIdeaTriage, updatePaperTriage, type InterestUpdate } from '../db/index.js';
+import { getDb, createInterest, listInterests, deleteInterestWithRuns, listPapers, getInterestById, updateInterest, listIdeasForPaper, listAllIdeas, listRuns, getRunById, updateIdeaTriage, updatePaperTriage, type InterestUpdate } from '../db/index.js';
 import { IdeaTriageSchema, PaperTriageSchema } from '../validation.js';
 import { validateCronExpression } from '../cron-validation.js';
 import { extractPaperById } from './extraction.js';
 import { analyzePaperById } from './analysis.js';
-import { runPipelineForInterest, getNextRunTime, DEFAULT_SOURCES } from './pipeline.js';
+import { startPipelineRun, getNextRunTime, DEFAULT_SOURCES } from './pipeline.js';
 import { InterestScheduler } from './scheduler.js';
 import { filterAndSortIdeas, filterAndSortPapers, PAPER_SOURCES, PROCESSING_STATUSES } from '../research-filters.js';
 import { toPaperResponse } from './responses.js';
@@ -17,7 +17,8 @@ const app = new Hono();
 
 const scheduler = new InterestScheduler({
   run: async (interestId: number) => {
-    await runPipelineForInterest(getDb(), interestId, 'scheduled');
+    const started = startPipelineRun(getDb(), interestId, 'scheduled');
+    if (started.kind === 'started') await started.done;
   },
 });
 
@@ -213,6 +214,16 @@ app.get('/api/runs', (c) => {
   return c.json(listRuns(db, interestId));
 });
 
+app.get('/api/runs/:id', (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) {
+    return c.json({ error: 'Invalid run id' }, 400);
+  }
+  const run = getRunById(getDb(), id);
+  if (!run) return c.json({ error: 'Run not found' }, 404);
+  return c.json(run);
+});
+
 app.post('/api/interests/:id/run', async (c) => {
   const id = Number(c.req.param('id'));
   if (Number.isNaN(id)) {
@@ -223,19 +234,24 @@ app.post('/api/interests/:id/run', async (c) => {
   if (!interest) {
     return c.json({ success: false, error: 'Interest not found' }, 404);
   }
-  const result = await runPipelineForInterest(db, id, 'manual');
-  const status = result.success ? 200 : 502;
+  const started = startPipelineRun(db, id, 'manual');
+  if (started.kind === 'conflict') {
+    const activeRun = started.activeRun;
+    return c.json(
+      {
+        success: false,
+        error: activeRun
+          ? `Run #${activeRun.id} is already running for this interest.`
+          : 'A run is already active for this interest.',
+        runId: activeRun?.id ?? null,
+        activeRun,
+      },
+      409,
+    );
+  }
   return c.json(
-    {
-      success: result.success,
-      interestId: id,
-      stored: result.counts.papersFound,
-      extracted: result.counts.pdfsExtracted,
-      analyzed: result.counts.papersAnalyzed,
-      warnings: result.warnings,
-      ...(result.error ? { error: result.error } : {}),
-    },
-    status,
+    { success: true, runId: started.runId, interestId: id, status: 'running' },
+    202,
   );
 });
 
@@ -245,7 +261,8 @@ app.post('/api/papers/:id/extract', async (c) => {
     return c.json({ success: false, error: 'Invalid id' }, 400);
   }
   const result = await extractPaperById(id);
-  return c.json({ success: result.success, paperId: id, pageCount: result.pageCount ?? null, wordCount: result.wordCount ?? null, error: result.error ?? null });
+  const status = result.error === 'Paper not found' ? 404 : result.success ? 200 : 502;
+  return c.json({ success: result.success, paperId: id, pageCount: result.pageCount ?? null, wordCount: result.wordCount ?? null, error: result.error ?? null }, status);
 });
 
 app.post('/api/papers/:id/analyze', async (c) => {
@@ -254,7 +271,10 @@ app.post('/api/papers/:id/analyze', async (c) => {
     return c.json({ success: false, error: 'Invalid id' }, 400);
   }
   const result = await analyzePaperById(id);
-  return c.json({ success: result.kind === 'analyzed', paperId: id, ideaCount: result.kind === 'analyzed' ? result.ideaCount : null, error: result.kind === 'failed' ? result.error : null });
+  const status = result.kind === 'failed' && result.error === 'Paper not found'
+    ? 404
+    : result.kind === 'analyzed' ? 200 : 502;
+  return c.json({ success: result.kind === 'analyzed', paperId: id, ideaCount: result.kind === 'analyzed' ? result.ideaCount : null, error: result.kind === 'failed' ? result.error : null }, status);
 });
 
 app.patch('/api/ideas/:id', async (c) => {

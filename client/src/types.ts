@@ -53,6 +53,11 @@ export const ideaWithPaperSchema = researchIdeaSchema.extend({
   paper_dismissed: z.number(),
 });
 
+export const runWarningSchema = z.object({
+  source: z.string(),
+  error: z.string(),
+});
+
 export const runSchema = z.object({
   id: z.number(),
   interest_id: z.number(),
@@ -62,6 +67,7 @@ export const runSchema = z.object({
   pdfs_extracted: z.number(),
   papers_analyzed: z.number(),
   error_summary: z.string().nullable(),
+  warnings: z.array(runWarningSchema).optional().transform(value => value ?? []),
   started_at: z.string(),
   finished_at: z.string().nullable(),
 });
@@ -81,14 +87,11 @@ export const analysisResultSchema = z.object({
   error: z.string().nullable(),
 });
 
-export const runResultSchema = z.object({
-  success: z.boolean(),
+export const runStartSchema = z.object({
+  success: z.literal(true),
+  runId: z.number(),
   interestId: z.number(),
-  stored: z.number(),
-  extracted: z.number(),
-  analyzed: z.number(),
-  warnings: z.array(z.object({ source: z.string(), error: z.string() })).optional(),
-  error: z.string().optional(),
+  status: z.literal('running'),
 });
 
 export const interestListSchema = z.array(interestSchema);

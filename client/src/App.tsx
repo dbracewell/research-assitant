@@ -13,7 +13,8 @@ import {
   paperSchema,
   researchIdeaSchema,
   runListSchema,
-  runResultSchema,
+  runSchema,
+  runStartSchema,
 } from './types';
 import type {
   IdeaFilters,
@@ -30,7 +31,7 @@ import { InterestManager } from './components/InterestManager';
 import { IdeaList } from './components/IdeaList';
 import { PaperDetail } from './components/PaperDetail';
 import { PaperList } from './components/PaperList';
-import { RunList } from './components/RunList';
+import { RunCard, RunList } from './components/RunList';
 import { EmptyState, InlineError, LoadingState, SuccessState } from './components/StatusMessage';
 import { WorkspaceTabs } from './components/WorkspaceTabs';
 import './styles.css';
@@ -68,6 +69,7 @@ export default function App() {
   const [runsError, setRunsError] = useState<string | null>(null);
 
   const [runningId, setRunningId] = useState<number | null>(null);
+  const [activeRunRequest, setActiveRunRequest] = useState<{ interestId: number; runId: number } | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   const [runNotice, setRunNotice] = useState<string | null>(null);
   const [extractingId, setExtractingId] = useState<number | null>(null);
@@ -82,6 +84,8 @@ export default function App() {
   const ideasRequestRef = useRef(0);
   const paperIdeasRequestRef = useRef(0);
   const runsRequestRef = useRef(0);
+  const paperFiltersRef = useRef(paperFilters);
+  paperFiltersRef.current = paperFilters;
 
   const loadInterests = useCallback(async () => {
     const requestId = ++interestsRequestRef.current;
@@ -106,15 +110,21 @@ export default function App() {
     }
   }, []);
 
-  const loadPapers = useCallback(async (interestId: number, filters: PaperFilters) => {
+  const loadPapers = useCallback(async (
+    interestId: number,
+    filters: PaperFilters,
+    options: { silent?: boolean } = {},
+  ) => {
     const requestId = ++papersRequestRef.current;
     const params = new URLSearchParams({ interestId: String(interestId) });
     if (filters.keyword.trim()) params.set('keyword', filters.keyword.trim());
     if (filters.source !== 'all') params.set('source', filters.source);
     if (filters.status !== 'all') params.set('status', filters.status);
     if (filters.includeDismissed) params.set('includeDismissed', 'true');
-    setPapersLoading(true);
-    setPapersError(null);
+    if (!options.silent) {
+      setPapersLoading(true);
+      setPapersError(null);
+    }
     try {
       const data = await requestJson({
         url: `/api/papers?${params.toString()}`,
@@ -130,7 +140,7 @@ export default function App() {
         setPapersError(errorMessage(cause, 'Could not load papers.'));
       }
     } finally {
-      if (requestId === papersRequestRef.current) setPapersLoading(false);
+      if (!options.silent && requestId === papersRequestRef.current) setPapersLoading(false);
     }
   }, []);
 
@@ -207,6 +217,75 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!activeRunRequest) return;
+    const { interestId, runId } = activeRunRequest;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const scheduleNextPoll = () => {
+      if (cancelled) return;
+      timer = window.setTimeout(() => void poll(), 1000);
+    };
+
+    async function poll() {
+      try {
+        const run = await requestJson({
+          url: `/api/runs/${runId}`,
+          schema: runSchema,
+          fallback: 'Could not load run progress',
+          networkMessage: 'Network error while loading run progress. Retrying…',
+        });
+        if (cancelled) return;
+
+        const isSelected = selectedId === interestId;
+        if (isSelected) {
+          // Invalidate any older list request before merging the fresh run.
+          runsRequestRef.current++;
+          setRunsLoading(false);
+          setRuns(current => [run, ...current.filter(item => item.id !== run.id)]);
+          setRunsLoadedFor(interestId);
+          setRunsError(null);
+          await loadPapers(interestId, paperFiltersRef.current, { silent: true });
+          if (cancelled) return;
+        }
+
+        if (run.status === 'running') {
+          scheduleNextPoll();
+          return;
+        }
+
+        // Keep watching even if the user opens another interest. This clears
+        // the running state and lets the run history show the final result.
+        setActiveRunRequest(null);
+        setRunningId(current => current === interestId ? null : current);
+        if (!isSelected) return;
+
+        const warnings = run.warnings.map(warning => `${warning.source}: ${warning.error}`).join('; ');
+        if (run.status === 'failed') {
+          setRunNotice(null);
+          const failure = `Run #${run.id} failed: ${run.error_summary ?? 'Unknown error'}`;
+          setRunError(warnings ? `${failure} Source warnings: ${warnings}` : failure);
+        } else {
+          setRunNotice(`Run #${run.id} completed: ${run.papers_found} discovered, ${run.pdfs_extracted} extracted, ${run.papers_analyzed} analyzed.`);
+          setRunError(warnings ? `Source warnings: ${warnings}` : null);
+        }
+      } catch (cause) {
+        if (cancelled) return;
+        if (selectedId === interestId) {
+          setRunsError(errorMessage(cause, 'Could not load run progress.'));
+        }
+        scheduleNextPoll();
+      }
+    }
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [activeRunRequest, selectedId, loadPapers]);
+
+  useEffect(() => {
     void loadInterests();
   }, [loadInterests]);
 
@@ -225,6 +304,8 @@ export default function App() {
     setRuns([]);
     setRunsLoadedFor(null);
     setRunsError(null);
+    setActiveRunRequest(null);
+    setRunningId(null);
     setRunError(null);
     setRunNotice(null);
     setActionError(null);
@@ -374,6 +455,11 @@ export default function App() {
   };
 
   const handleRun = async (id: number) => {
+    if (activeRunRequest) {
+      setRunError(`Run #${activeRunRequest.runId} is still running. Wait for it to finish before starting another run.`);
+      return;
+    }
+
     const changingInterest = selectedId !== id;
     setSelectedId(id);
     setSelectedPaperId(null);
@@ -399,29 +485,25 @@ export default function App() {
       const res = await fetch(`/api/interests/${id}/run`, { method: 'POST' });
       if (!res.ok) {
         setRunError(await responseError(res, 'Run failed'));
-      } else {
-        const data: unknown = await res.json().catch(() => null);
-        const parsed = runResultSchema.safeParse(data);
-        if (!parsed.success) throw new Error('The server returned an unexpected run response.');
-        const result = parsed.data;
-        if (!result.success) {
-          setRunError(result.error ?? 'Run failed');
-        } else if (result.stored === 0) {
-          setRunNotice('Run finished: no new papers found.');
-        } else {
-          setRunNotice(`Run completed: ${result.stored} new paper${result.stored === 1 ? '' : 's'} found.`);
-        }
-        if (result.warnings && result.warnings.length > 0) {
-          const messages = result.warnings.map(warning => `${warning.source}: ${warning.error}`).join('; ');
-          setRunError(previous => `${previous ? `${previous} ` : ''}Source warnings: ${messages}`);
-        }
+        setRunningId(null);
+        await loadRuns(id);
+        return;
       }
-      await loadPapers(id, emptyPaperFilters);
-      await loadRuns(id);
+
+      const data: unknown = await res.json().catch(() => null);
+      const parsed = runStartSchema.safeParse(data);
+      if (!parsed.success) throw new Error('The server returned an unexpected run response.');
+      const result = parsed.data;
+      setActiveRunRequest({ interestId: id, runId: result.runId });
+      setRunNotice(`Run #${result.runId} started. Watching progress…`);
+      await Promise.all([
+        loadPapers(id, emptyPaperFilters),
+        loadRuns(id),
+      ]);
     } catch (cause) {
-      setRunError(errorMessage(cause, 'Network error while running the search.'));
-    } finally {
+      setActiveRunRequest(null);
       setRunningId(null);
+      setRunError(errorMessage(cause, 'Network error while starting the search.'));
     }
   };
 
@@ -552,12 +634,12 @@ export default function App() {
         fallback: 'Could not extract the PDF',
       });
       if (!result.success) setActionError(result.error ?? 'Extraction failed.');
-      if (selectedId !== null) await loadPapers(selectedId, paperFilters);
-      if (selectedPaperId === paperId) await loadPaperIdeas(paperId);
     } catch (cause) {
       setActionError(errorMessage(cause, 'Could not extract the PDF.'));
     } finally {
       setExtractingId(null);
+      if (selectedId !== null) await loadPapers(selectedId, paperFilters);
+      if (selectedPaperId === paperId) await loadPaperIdeas(paperId);
     }
   };
 
@@ -572,15 +654,15 @@ export default function App() {
         fallback: 'Could not analyze the paper',
       });
       if (!result.success) setActionError(result.error ?? 'Analysis failed.');
+    } catch (cause) {
+      setActionError(errorMessage(cause, 'Could not analyze the paper.'));
+    } finally {
+      setAnalyzingId(null);
       if (selectedId !== null) {
         await loadPapers(selectedId, paperFilters);
         await loadIdeas(selectedId, ideaFilters);
       }
       if (selectedPaperId === paperId) await loadPaperIdeas(paperId);
-    } catch (cause) {
-      setActionError(errorMessage(cause, 'Could not analyze the paper.'));
-    } finally {
-      setAnalyzingId(null);
     }
   };
 
@@ -589,6 +671,9 @@ export default function App() {
   const selectedPapers = selectedId === null ? [] : papers.filter(paper => paper.interest_id === selectedId);
   const selectedIdeas = selectedId === null ? [] : ideas.filter(idea => idea.interest_id === selectedId);
   const selectedRuns = selectedId === null ? [] : runs.filter(run => run.interest_id === selectedId);
+  const activeRunDetails = activeRunRequest && selectedId === activeRunRequest.interestId
+    ? selectedRuns.find(run => run.id === activeRunRequest.runId) ?? null
+    : null;
   const papersLoaded = selectedId !== null && papersLoadedFor === selectedId;
   const ideasLoaded = selectedId !== null && ideasLoadedFor === selectedId;
   const paperIdeasLoaded = selectedPaperId !== null && paperIdeasLoadedFor === selectedPaperId;
@@ -610,6 +695,7 @@ export default function App() {
           loaded={interestsLoaded}
           error={interestsError}
           runningId={runningId}
+          runDisabled={runningId !== null}
           onRetry={() => void loadInterests()}
           onSelect={handleSelect}
           onRun={id => void handleRun(id)}
@@ -631,7 +717,14 @@ export default function App() {
               <WorkspaceTabs tab={tab} onChange={handleTab} />
               {runError ? <InlineError message={runError} /> : null}
               {runNotice ? <SuccessState>{runNotice}</SuccessState> : null}
-              {runningId !== null ? <LoadingState label="search run in progress" /> : null}
+              {activeRunRequest && selectedId === activeRunRequest.interestId ? (
+                <div className="active-run" aria-live="polite">
+                  {activeRunDetails
+                    ? <RunCard run={activeRunDetails} />
+                    : <LoadingState label={`run #${activeRunRequest.runId} progress`} />}
+                  {runsError ? <InlineError message={runsError} /> : null}
+                </div>
+              ) : runningId === selectedId ? <LoadingState label="starting search run" /> : null}
               <div
                 className="workspace-panel"
                 role="tabpanel"

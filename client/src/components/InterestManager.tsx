@@ -58,6 +58,7 @@ type InterestItemProps = {
   interest: Interest;
   selected: boolean;
   running: boolean;
+  runDisabled: boolean;
   draft: string;
   onDraftChange: (expression: string) => void;
   onDraftSaved: () => void;
@@ -72,6 +73,7 @@ function InterestItem({
   interest,
   selected,
   running,
+  runDisabled,
   draft,
   onDraftChange,
   onDraftSaved,
@@ -166,7 +168,7 @@ function InterestItem({
           <p className="interest-sources">Sources: {enabledSourceNames(interest.sources_enabled)}</p>
         </div>
         <div className="button-row interest-card__actions">
-          <button type="button" className="button button--small" onClick={() => onRun(interest.id)} disabled={running}>
+          <button type="button" className="button button--small" onClick={() => onRun(interest.id)} disabled={runDisabled}>
             {running ? 'Running…' : 'Run Search'}
           </button>
           <button
@@ -355,6 +357,7 @@ type InterestManagerProps = {
   loaded: boolean;
   error: string | null;
   runningId: number | null;
+  runDisabled: boolean;
   onRetry: () => void;
   onSelect: (id: number) => void;
   onRun: (id: number) => void;
@@ -371,6 +374,7 @@ export function InterestManager({
   loaded,
   error,
   runningId,
+  runDisabled,
   onRetry,
   onSelect,
   onRun,
@@ -453,6 +457,7 @@ export function InterestManager({
                 interest={interest}
                 selected={selectedId === interest.id}
                 running={runningId === interest.id}
+                runDisabled={runDisabled}
                 draft={scheduleDraftFor({ drafts: scheduleDrafts, interest })}
                 onDraftChange={expression => setScheduleDrafts(current => withScheduleDraft({
                   drafts: current,
