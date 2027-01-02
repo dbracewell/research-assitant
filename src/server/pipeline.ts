@@ -160,7 +160,7 @@ async function executePipelineRun(
   interestId: number,
 ): Promise<PipelineResult> {
   const counts: RunCounts = { papersFound: 0, pdfsExtracted: 0, papersAnalyzed: 0 };
-  let warnings: RunWarning[] = [];
+  const warnings: RunWarning[] = [];
   const runErrors: string[] = [];
 
   const currentErrorSummary = (): string | null => {

@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { getDb, createInterest, listInterests, deleteInterest, type InterestCreate, createPaper, listPapers, replacePaperIdeas, updateIdeaTriage, updatePaperTriage, listAllIdeas } from './db/index.js';
-import Database from 'better-sqlite3';
+import { getDb, createInterest, listInterests, deleteInterest, createPaper, listPapers, replacePaperIdeas, updateIdeaTriage, updatePaperTriage, listAllIdeas } from './db/index.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';

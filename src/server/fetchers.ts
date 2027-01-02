@@ -193,7 +193,7 @@ export class ArxivFetcher implements PaperSourceFetcher {
   private extractArxivId(idUrl: string | null): string {
     if (!idUrl) return '';
     // idUrl like http://arxiv.org/abs/2101.00001v1
-    const match = idUrl.match(/\/abs\/([^\/]+)/);
+    const match = idUrl.match(/\/abs\/([^/]+)/);
     if (match) {
       return match[1].replace(/v\d+$/, '');
     }

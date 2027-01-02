@@ -40,7 +40,7 @@ export function getDb(): Database.Database {
   try { db.exec(`ALTER TABLE research_interests ADD COLUMN sources_enabled TEXT`); } catch {}
   // Set default for existing rows
   try {
-    db.exec(`UPDATE research_interests SET sources_enabled = '{\"arxiv\":true,\"openalex\":true,\"acl_anthology\":true}' WHERE sources_enabled IS NULL`);
+    db.exec(`UPDATE research_interests SET sources_enabled = '{"arxiv":true,"openalex":true,"acl_anthology":true}' WHERE sources_enabled IS NULL`);
   } catch {}
   // Migration for cron schedule columns
   try { db.exec(`ALTER TABLE research_interests ADD COLUMN cron_expression TEXT`); } catch {}
