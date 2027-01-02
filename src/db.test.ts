@@ -214,6 +214,7 @@ describe('Triage persistence', () => {
     const reopened = getDb();
     expect(reopenColumns(reopened, 'papers')).toContain('dismissed');
     expect(reopenColumns(reopened, 'papers')).toContain('note');
+    expect(reopenColumns(reopened, 'papers')).toContain('extracted_pages_json');
     expect(reopenColumns(reopened, 'research_ideas')).toContain('starred');
     expect(reopenColumns(reopened, 'research_ideas')).toContain('note');
   });

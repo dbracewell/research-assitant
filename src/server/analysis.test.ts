@@ -116,11 +116,12 @@ describe('buildAnalysisPrompt', () => {
     expect(prompt.endsWith('…')).toBe(true);
   });
 
-  it('uses LLM_PROMPT_MAX_CHARS by default', () => {
-    const text = `x`.repeat(LLM_PROMPT_MAX_CHARS + 5000);
+  it('retains text beyond the legacy prompt budget by default', () => {
+    const text = `${'x'.repeat(LLM_PROMPT_MAX_CHARS + 5000)} LIMITATIONS-AT-END`;
     const prompt = buildAnalysisPrompt({ title: 'T', abstract: null, extractedText: text });
-    expect(prompt.length).toBeLessThan(LLM_PROMPT_MAX_CHARS + 1200);
-    expect(prompt.endsWith('…')).toBe(true);
+    expect(prompt).toContain(text);
+    expect(prompt).toContain('LIMITATIONS-AT-END');
+    expect(prompt.endsWith('…')).toBe(false);
   });
 
   it('does not truncate text within the budget', () => {

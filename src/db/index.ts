@@ -86,6 +86,9 @@ export function getDb(): Database.Database {
   try { db.exec(`ALTER TABLE papers ADD COLUMN page_count INTEGER`); } catch {}
   try { db.exec(`ALTER TABLE papers ADD COLUMN word_count INTEGER`); } catch {}
   try { db.exec(`ALTER TABLE papers ADD COLUMN extracted_text TEXT`); } catch {}
+  // Page text is stored separately so extraction diagnostics can identify the
+  // source page without sending the complete PDF text to the browser.
+  try { db.exec(`ALTER TABLE papers ADD COLUMN extracted_pages_json TEXT`); } catch {}
   try { db.exec(`ALTER TABLE papers ADD COLUMN extraction_error TEXT`); } catch {}
   // Migration for analysis columns
   try { db.exec(`ALTER TABLE papers ADD COLUMN analysis_status TEXT DEFAULT 'pending'`); } catch {}
@@ -174,6 +177,11 @@ export function deleteInterestWithRuns(db: Database.Database, id: number): boole
   return tx();
 }
 
+export type ExtractedPage = {
+  page: number;
+  text: string;
+};
+
 export type Paper = {
   id: number;
   interest_id: number;
@@ -191,6 +199,7 @@ export type Paper = {
   page_count?: number | null;
   word_count?: number | null;
   extracted_text?: string | null;
+  extracted_pages_json?: string | null;
   extraction_error?: string | null;
   analysis_status?: string | null;
   summary?: string | null;
@@ -212,7 +221,7 @@ export type PaperCreate = {
   landing_url?: string | null;
 };
 
-export const PAPER_COLUMNS = `id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at, extraction_status, page_count, word_count, extracted_text, extraction_error, analysis_status, summary, analysis_error, dismissed, note`;
+export const PAPER_COLUMNS = `id, interest_id, source, external_id, doi, title, authors_json, abstract, published_at, pdf_url, landing_url, created_at, extraction_status, page_count, word_count, extracted_text, extracted_pages_json, extraction_error, analysis_status, summary, analysis_error, dismissed, note`;
 
 export type PaperListOptions = {
   interestId?: number;

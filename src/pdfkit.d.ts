@@ -5,6 +5,7 @@ declare module 'pdfkit' {
     on(event: 'end', listener: () => void): this;
     on(event: 'error', listener: (error: Error) => void): this;
     text(text: string): this;
+    addPage(): this;
     end(): this;
   }
 }

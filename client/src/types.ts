@@ -11,6 +11,17 @@ export const interestSchema = z.object({
   next_run_at: z.string().nullable(),
 });
 
+export const extractionPreviewPageSchema = z.object({
+  page: z.number(),
+  text: z.string(),
+  truncated: z.boolean(),
+});
+
+export const extractionPreviewSchema = z.object({
+  pages: z.array(extractionPreviewPageSchema),
+  truncated: z.boolean(),
+});
+
 export const paperSchema = z.object({
   id: z.number(),
   interest_id: z.number(),
@@ -27,6 +38,7 @@ export const paperSchema = z.object({
   extraction_status: z.string().nullable(),
   page_count: z.number().nullable(),
   word_count: z.number().nullable(),
+  extraction_preview: extractionPreviewSchema.nullable(),
   extraction_error: z.string().nullable(),
   analysis_status: z.string().nullable(),
   summary: z.string().nullable(),

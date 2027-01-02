@@ -92,6 +92,11 @@ export function PaperDetail({
             {extracting ? 'Extracting…' : 'Extract PDF'}
           </button>
         ) : null}
+        {extractionStatus === 'extracted' ? (
+          <button type="button" className="button" onClick={() => onRetryExtraction(paper.id)} disabled={extracting}>
+            {extracting ? 'Re-extracting…' : 'Re-extract PDF'}
+          </button>
+        ) : null}
         {analysisStatus === 'failed' && paper.summary ? <p className="muted">Showing the last successful analysis.</p> : null}
         {analysisStatus === 'pending' ? <p className="state state--loading" role="status"><strong>Loading:</strong> Analysis pending…</p> : null}
         {paper.analysis_status === null || paper.analysis_status === 'pending' || paper.analysis_status === 'failed' || paper.analysis_status === 'analyzed' ? (
@@ -112,6 +117,30 @@ export function PaperDetail({
           </button>
         ) : null}
       </section>
+
+      {paper.extraction_preview ? (
+        <section className="detail-section" aria-labelledby={`extraction-preview-${paper.id}`}>
+          <h3 id={`extraction-preview-${paper.id}`}>Extraction preview</h3>
+          <p className="muted">
+            Page-by-page excerpts for extraction diagnostics. The complete PDF text stays on the server.
+          </p>
+          <details className="extraction-preview">
+            <summary>Show page excerpts ({paper.extraction_preview.pages.length} pages)</summary>
+            <ol className="extraction-preview__pages">
+              {paper.extraction_preview.pages.map(page => (
+                <li key={page.page}>
+                  <strong>Page {page.page}</strong>
+                  {page.truncated ? <span className="muted"> (excerpt; middle omitted)</span> : null}
+                  <p className="pre-wrap">{page.text || 'No text extracted from this page.'}</p>
+                </li>
+              ))}
+            </ol>
+            {paper.extraction_preview.truncated ? (
+              <p className="muted">Excerpts omit the middle of long pages; retry extraction if a section is missing.</p>
+            ) : null}
+          </details>
+        </section>
+      ) : null}
 
       <section className="detail-section" aria-labelledby={`abstract-${paper.id}`}>
         <h3 id={`abstract-${paper.id}`}>Abstract</h3>
