@@ -22,6 +22,13 @@ export function IdeaCard({
   noteSaving = false,
   noteSaved = false,
 }: IdeaCardProps) {
+  const hasEvidence = idea.evidence_page != null
+    && idea.evidence_section != null
+    && idea.evidence_quote != null;
+  const pdfPageUrl = pdfUrl && idea.evidence_page != null
+    ? `${pdfUrl.split('#')[0]}#page=${idea.evidence_page}`
+    : null;
+
   return (
     <article className="idea-card">
       <div className="idea-card__header">
@@ -44,6 +51,26 @@ export function IdeaCard({
         <p><strong>Gap:</strong> {idea.gap_description}</p>
         <p><strong>Follow-up angle:</strong> {idea.proposed_followup}</p>
       </div>
+      {hasEvidence ? (
+        <div className="idea-evidence">
+          <blockquote className="idea-evidence__quote">“{idea.evidence_quote}”</blockquote>
+          <p className="idea-evidence__meta">
+            <strong>Section:</strong> {idea.evidence_section}
+            <span aria-hidden="true"> · </span>
+            <strong>Page:</strong> {idea.evidence_page}
+          </p>
+          {pdfPageUrl ? (
+            <a
+              href={pdfPageUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`View page ${idea.evidence_page} of the source PDF for ${idea.title}`}
+            >
+              View page {idea.evidence_page} in source PDF
+            </a>
+          ) : <span className="muted">Source PDF unavailable</span>}
+        </div>
+      ) : null}
       <div className="source-links">
         {pdfUrl ? (
           <a href={pdfUrl} target="_blank" rel="noopener noreferrer" aria-label={`View source PDF for ${idea.title}`}>

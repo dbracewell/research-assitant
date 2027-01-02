@@ -13,6 +13,9 @@ const originalIdea = {
   title: 'Study long-context failures',
   gap_description: 'The experiments stop at short contexts.',
   proposed_followup: 'Evaluate failure modes on long documents.',
+  evidence_page: 4,
+  evidence_section: 'Limitations',
+  evidence_quote: 'The experiments stop at short contexts.',
 };
 
 describe('idea reconciliation', () => {
@@ -53,6 +56,9 @@ describe('idea reconciliation', () => {
       title: originalIdea.title,
       starred: 1,
       note: 'Worth pursuing',
+      evidence_page: 4,
+      evidence_section: 'Limitations',
+      evidence_quote: 'The experiments stop at short contexts.',
     });
   });
 

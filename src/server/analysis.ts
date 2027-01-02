@@ -1,7 +1,17 @@
 import { z } from 'zod';
 import Database from 'better-sqlite3';
-import { getDb, getPaperById, setAnalysisState, replacePaperIdeas } from '../db/index.js';
+import {
+  getDb,
+  getPaperById,
+  setAnalysisState,
+  replacePaperIdeas,
+  type ExtractedPage,
+  type Paper,
+} from '../db/index.js';
 import { fetchErrorMessage } from './extraction.js';
+import { parsePageMarkers, selectAnalysisContext } from './analysis-context.js';
+
+export { parsePageMarkers, selectAnalysisContext } from './analysis-context.js';
 
 export const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS ?? 120000);
 // Retained for compatibility. Full text is used unless a caller explicitly
@@ -20,15 +30,24 @@ export const LLM_CONFIG = {
   },
 };
 
+export const ResearchEvidenceSchema = z.object({
+  page: z.number().int().positive('evidence page must be a positive integer'),
+  section: z.string().trim().min(1, 'evidence section is required'),
+  quote: z.string().trim().min(1, 'evidence quote is required'),
+});
+
 export const ResearchIdeaSchema = z.object({
   title: z.string().trim().min(1, 'title is required'),
   gap_description: z.string().trim().min(1, 'gap_description is required'),
   proposed_followup: z.string().trim().min(1, 'proposed_followup is required'),
+  evidence: ResearchEvidenceSchema,
 });
 
 export const LlmAnalysisSchema = z.object({
   summary: z.string().trim().min(1, 'summary is required'),
-  ideas: z.array(ResearchIdeaSchema).min(1, 'at least one follow-up idea is required'),
+  ideas: z.array(ResearchIdeaSchema)
+    .min(2, 'Return 2 to 5 follow-up ideas')
+    .max(5, 'Return 2 to 5 follow-up ideas'),
 });
 
 export type LlmAnalysis = z.infer<typeof LlmAnalysisSchema>;
@@ -47,7 +66,7 @@ export function stripCodeFences(text: string): string {
   return trimmed;
 }
 
-export function parseLlmAnalysis(raw: string): LlmAnalysis {
+export function parseLlmAnalysis(raw: string, pages?: ExtractedPage[]): LlmAnalysis {
   const json = stripCodeFences(raw);
   let value: unknown;
   try {
@@ -61,13 +80,28 @@ export function parseLlmAnalysis(raw: string): LlmAnalysis {
     const path = issue?.path?.length ? `${issue.path.join('.')}: ` : '';
     throw new Error(`Invalid LLM response: ${path}${issue?.message ?? 'failed validation'}`);
   }
+  if (pages) validateAnalysisEvidence(parsed.data, pages);
   return parsed.data;
+}
+
+/** Validate every quote against the complete stored text of its claimed page. */
+export function validateAnalysisEvidence(analysis: LlmAnalysis, pages: ExtractedPage[]): void {
+  analysis.ideas.forEach((idea, index) => {
+    const page = pages.find(candidate => candidate.page === idea.evidence.page);
+    if (!page) {
+      throw new Error(`Invalid LLM response: idea ${index + 1} cites page ${idea.evidence.page}, which is not in the extracted PDF`);
+    }
+    if (!page.text.includes(idea.evidence.quote)) {
+      throw new Error(`Invalid LLM response: idea ${index + 1} evidence quote is not an exact quote from page ${idea.evidence.page}`);
+    }
+  });
 }
 
 export type AnalysisInput = {
   title: string;
   abstract: string | null;
   extractedText: string;
+  pages?: ExtractedPage[];
 };
 
 export type BuildPromptOptions = {
@@ -84,25 +118,40 @@ export function buildAnalysisPrompt(
   input: AnalysisInput,
   options: BuildPromptOptions = {},
 ): string {
-  const maxTextChars = options.maxTextChars ?? (
-    process.env.LLM_PROMPT_MAX_CHARS === undefined ? undefined : LLM_PROMPT_MAX_CHARS
-  );
-  let text = input.extractedText;
-  if (maxTextChars !== undefined && Number.isFinite(maxTextChars) && text.length > maxTextChars) {
-    const cut = text.slice(0, maxTextChars);
-    const lastSpace = cut.lastIndexOf(' ');
-    text = (lastSpace > 0 ? cut.slice(0, lastSpace) : cut) + '…';
+  const configuredMaxTextChars = process.env.LLM_PROMPT_MAX_CHARS === undefined
+    ? undefined
+    : Number(process.env.LLM_PROMPT_MAX_CHARS);
+  const maxTextChars = options.maxTextChars ?? configuredMaxTextChars;
+  if (maxTextChars !== undefined && (!Number.isFinite(maxTextChars) || maxTextChars <= 0)) {
+    throw new Error('LLM_PROMPT_MAX_CHARS must be a positive number');
+  }
+
+  const pages = input.pages && input.pages.length > 0
+    ? input.pages
+    : parsePageMarkers(input.extractedText);
+  let text: string;
+  if (pages.length > 0) {
+    text = selectAnalysisContext(pages, maxTextChars);
+  } else {
+    // Retain the legacy behavior for callers that only have an unmarked text
+    // string. The application itself always supplies page-aware extraction.
+    text = input.extractedText;
+    if (maxTextChars !== undefined && text.length > maxTextChars) {
+      const cut = text.slice(0, maxTextChars);
+      const lastSpace = cut.lastIndexOf(' ');
+      text = (lastSpace > 0 ? cut.slice(0, lastSpace) : cut) + '…';
+    }
   }
   const abstract = input.abstract ? `\n\nAbstract (from the repository):\n${input.abstract}` : '';
   return [
     'You are an academic research assistant helping a single researcher triage a new paper.',
-    'Read the full text of the paper below, identify the concrete research gaps, limitations, and open questions it leaves behind, and return ONLY a JSON object (no markdown, no commentary) with exactly this shape:',
-    '{"summary": "a 3-5 sentence structured summary of the paper: what problem it tackles, the main method, key results, and its main limitations", "ideas": [{"title": "short title for a publishable follow-up idea", "gap_description": "the specific gap, limitation, or open question in this paper the idea addresses", "proposed_followup": "a concrete, publishable follow-up research angle that addresses the gap"}]}',
-    'Return 2 to 5 ideas. Every idea must be grounded in the paper text, not generic advice.',
+    'Read the page/section-aware text of the paper below, identify the concrete research gaps, limitations, and open questions it leaves behind, and return ONLY a JSON object (no markdown, no commentary) with exactly this shape:',
+    '{"summary": "a 3-5 sentence structured summary of the paper: what problem it tackles, the main method, key results, and its main limitations", "ideas": [{"title": "short title for a publishable follow-up idea", "gap_description": "the specific gap, limitation, or open question in this paper the idea addresses", "proposed_followup": "a concrete, publishable follow-up research angle that addresses the gap", "evidence": {"page": 1, "section": "the section containing the supporting text", "quote": "an exact quote copied from that PDF page"}}]}',
+    'Return 2 to 5 ideas. Every idea must be grounded in the paper text, not generic advice. Each evidence.quote must be an exact substring of the extracted text on evidence.page, and evidence.section must name the section containing that quote.',
     `Paper title: ${input.title}`,
     abstract,
     '',
-    'Full paper text:',
+    'Paper text (page/section labels preserved when excerpted):',
     text,
   ].join('\n');
 }
@@ -149,6 +198,39 @@ export type AnalyzeResult =
   | { kind: 'analyzed'; ideaCount: number }
   | { kind: 'failed'; error: string };
 
+const storedAnalysisPagesSchema = z.array(z.object({
+  page: z.number().int().positive(),
+  text: z.string(),
+}));
+
+function completeStoredPages(paper: Paper): ExtractedPage[] {
+  const invalidExtraction = (): Error => new Error(
+    'Full page-aware PDF extraction is required before analysis. Re-extract the PDF.',
+  );
+  if (!paper.extracted_pages_json || paper.page_count === null || paper.page_count === undefined) {
+    throw invalidExtraction();
+  }
+
+  let value: unknown;
+  try {
+    value = JSON.parse(paper.extracted_pages_json);
+  } catch {
+    throw invalidExtraction();
+  }
+  const parsed = storedAnalysisPagesSchema.safeParse(value);
+  if (
+    !parsed.success
+    || parsed.data.length === 0
+    || parsed.data.length !== paper.page_count
+    || !parsed.data.some(page => page.text.trim().length > 0)
+  ) {
+    throw invalidExtraction();
+  }
+  const pageNumbers = new Set(parsed.data.map(page => page.page));
+  if (pageNumbers.size !== parsed.data.length) throw invalidExtraction();
+  return parsed.data;
+}
+
 /**
  * Analyze a paper using the configured LLM endpoint. Requires the paper to
  * have extracted full text. Records analysis_status, summary and
@@ -168,18 +250,35 @@ export async function analyzePaperById(paperId: number, db?: Database.Database):
     setAnalysisState(database, paperId, 'failed', null, message);
     return { kind: 'failed', error: message };
   }
+  let pages: ExtractedPage[];
+  try {
+    pages = completeStoredPages(paper);
+  } catch (err) {
+    const message = fetchErrorMessage(err, 'Full page-aware PDF extraction is required before analysis.');
+    setAnalysisState(database, paperId, 'failed', null, message);
+    return { kind: 'failed', error: message };
+  }
+
   setAnalysisState(database, paperId, 'pending');
   try {
     const prompt = buildAnalysisPrompt({
       title: paper.title,
       abstract: paper.abstract,
       extractedText: paper.extracted_text,
+      pages,
     });
     const raw = await callChatCompletions(prompt);
-    const analysis = parseLlmAnalysis(raw);
+    const analysis = parseLlmAnalysis(raw, pages);
     const tx = database.transaction((a: LlmAnalysis) => {
       setAnalysisState(database, paperId, 'analyzed', a.summary, null);
-      replacePaperIdeas(database, paperId, a.ideas);
+      replacePaperIdeas(database, paperId, a.ideas.map(idea => ({
+        title: idea.title,
+        gap_description: idea.gap_description,
+        proposed_followup: idea.proposed_followup,
+        evidence_page: idea.evidence.page,
+        evidence_section: idea.evidence.section,
+        evidence_quote: idea.evidence.quote,
+      })));
     });
     tx(analysis);
     return { kind: 'analyzed', ideaCount: analysis.ideas.length };
