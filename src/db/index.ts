@@ -105,6 +105,9 @@ export function getDb(): Database.Database {
       title TEXT NOT NULL,
       gap_description TEXT NOT NULL,
       proposed_followup TEXT NOT NULL,
+      evidence_page INTEGER,
+      evidence_section TEXT,
+      evidence_quote TEXT,
       created_at TEXT NOT NULL,
       FOREIGN KEY(paper_id) REFERENCES papers(id) ON DELETE CASCADE
     );
@@ -112,6 +115,11 @@ export function getDb(): Database.Database {
   // Migration for triage columns (starring and personal notes)
   try { db.exec(`ALTER TABLE research_ideas ADD COLUMN starred INTEGER NOT NULL DEFAULT 0`); } catch {}
   try { db.exec(`ALTER TABLE research_ideas ADD COLUMN note TEXT`); } catch {}
+  // Evidence is nullable only for rows created before grounded ideas existed.
+  // New LLM results always populate all three fields.
+  try { db.exec(`ALTER TABLE research_ideas ADD COLUMN evidence_page INTEGER`); } catch {}
+  try { db.exec(`ALTER TABLE research_ideas ADD COLUMN evidence_section TEXT`); } catch {}
+  try { db.exec(`ALTER TABLE research_ideas ADD COLUMN evidence_quote TEXT`); } catch {}
   return db;
 }
 
@@ -394,6 +402,9 @@ export type ResearchIdea = {
   title: string;
   gap_description: string;
   proposed_followup: string;
+  evidence_page?: number | null;
+  evidence_section?: string | null;
+  evidence_quote?: string | null;
   created_at: string;
   starred?: number | null;
   note?: string | null;
@@ -406,7 +417,7 @@ export type IdeaTriageUpdate = {
 
 export function updateIdeaTriage(db: Database.Database, id: number, data: IdeaTriageUpdate): ResearchIdea | undefined {
   const get = db.prepare(
-    `SELECT id, paper_id, title, gap_description, proposed_followup, created_at, starred, note FROM research_ideas WHERE id = ?`
+    `SELECT id, paper_id, title, gap_description, proposed_followup, evidence_page, evidence_section, evidence_quote, created_at, starred, note FROM research_ideas WHERE id = ?`
   );
   const current = get.get(id) as unknown as ResearchIdea | undefined;
   if (!current) return undefined;
@@ -439,16 +450,26 @@ export function setAnalysisState(
   ).run(status, error, paperId);
 }
 
-type ResearchIdeaInput = Pick<ResearchIdea, 'title' | 'gap_description' | 'proposed_followup'>;
+type ResearchIdeaInput = Pick<
+  ResearchIdea,
+  'title' | 'gap_description' | 'proposed_followup' | 'evidence_page' | 'evidence_section' | 'evidence_quote'
+>;
 
 function normalizeIdeaText(value: string): string {
   return value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
+function sameEvidence(left: ResearchIdeaInput, right: ResearchIdeaInput): boolean {
+  return left.evidence_page === right.evidence_page
+    && (left.evidence_section ?? '') === (right.evidence_section ?? '')
+    && (left.evidence_quote ?? '') === (right.evidence_quote ?? '');
+}
+
 function sameIdeaContent(left: ResearchIdeaInput, right: ResearchIdeaInput): boolean {
   return normalizeIdeaText(left.title) === normalizeIdeaText(right.title)
     && normalizeIdeaText(left.gap_description) === normalizeIdeaText(right.gap_description)
-    && normalizeIdeaText(left.proposed_followup) === normalizeIdeaText(right.proposed_followup);
+    && normalizeIdeaText(left.proposed_followup) === normalizeIdeaText(right.proposed_followup)
+    && sameEvidence(left, right);
 }
 
 function sameIdeaAngle(left: ResearchIdeaInput, right: ResearchIdeaInput): boolean {
@@ -495,24 +516,44 @@ export function replacePaperIdeas(db: Database.Database, paperId: number, ideas:
     const matchedIds = new Set<number>();
     const update = db.prepare(`
       UPDATE research_ideas
-      SET title = ?, gap_description = ?, proposed_followup = ?
+      SET title = ?, gap_description = ?, proposed_followup = ?,
+          evidence_page = ?, evidence_section = ?, evidence_quote = ?
       WHERE id = ?
     `);
     const insert = db.prepare(`
-      INSERT INTO research_ideas (paper_id, title, gap_description, proposed_followup, created_at)
-      VALUES (?, ?, ?, ?, datetime('now'))
+      INSERT INTO research_ideas (
+        paper_id, title, gap_description, proposed_followup,
+        evidence_page, evidence_section, evidence_quote, created_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
     `);
     const remove = db.prepare(`DELETE FROM research_ideas WHERE id = ?`);
 
     list.forEach((idea, incomingIndex) => {
       const existingIndex = matches.get(incomingIndex);
       if (existingIndex === undefined) {
-        insert.run(paperId, idea.title, idea.gap_description, idea.proposed_followup);
+        insert.run(
+          paperId,
+          idea.title,
+          idea.gap_description,
+          idea.proposed_followup,
+          idea.evidence_page ?? null,
+          idea.evidence_section ?? null,
+          idea.evidence_quote ?? null,
+        );
         return;
       }
       const current = existing[existingIndex];
       matchedIds.add(current.id);
-      update.run(idea.title, idea.gap_description, idea.proposed_followup, current.id);
+      update.run(
+        idea.title,
+        idea.gap_description,
+        idea.proposed_followup,
+        idea.evidence_page ?? null,
+        idea.evidence_section ?? null,
+        idea.evidence_quote ?? null,
+        current.id,
+      );
     });
 
     for (const current of existing) {
@@ -525,7 +566,7 @@ export function replacePaperIdeas(db: Database.Database, paperId: number, ideas:
   return ideas.length;
 }
 
-const IDEA_COLUMNS = `id, paper_id, title, gap_description, proposed_followup, created_at, starred, note`;
+const IDEA_COLUMNS = `id, paper_id, title, gap_description, proposed_followup, evidence_page, evidence_section, evidence_quote, created_at, starred, note`;
 
 export function listIdeasForPaper(db: Database.Database, paperId: number): ResearchIdea[] {
   const stmt = db.prepare(
@@ -563,7 +604,8 @@ export function listAllIdeas(db: Database.Database, options: IdeaListOptions = {
   }
   const whereClause = where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '';
   const stmt = db.prepare(`
-    SELECT ri.id, ri.paper_id, ri.title, ri.gap_description, ri.proposed_followup, ri.created_at, ri.starred, ri.note,
+    SELECT ri.id, ri.paper_id, ri.title, ri.gap_description, ri.proposed_followup,
+           ri.evidence_page, ri.evidence_section, ri.evidence_quote, ri.created_at, ri.starred, ri.note,
            p.title AS paper_title, p.pdf_url, p.interest_id, IFNULL(p.dismissed, 0) AS paper_dismissed
     FROM research_ideas ri
     JOIN papers p ON p.id = ri.paper_id

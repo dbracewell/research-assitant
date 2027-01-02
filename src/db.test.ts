@@ -223,6 +223,9 @@ describe('Triage persistence', () => {
     expect(reopenColumns(reopened, 'papers')).toContain('extracted_pages_json');
     expect(reopenColumns(reopened, 'research_ideas')).toContain('starred');
     expect(reopenColumns(reopened, 'research_ideas')).toContain('note');
+    expect(reopenColumns(reopened, 'research_ideas')).toContain('evidence_page');
+    expect(reopenColumns(reopened, 'research_ideas')).toContain('evidence_section');
+    expect(reopenColumns(reopened, 'research_ideas')).toContain('evidence_quote');
   });
 });
 

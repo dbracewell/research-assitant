@@ -53,6 +53,20 @@ function llmResponse(): Response {
             title: 'Fixture follow-up',
             gap_description: 'The fixture identifies a concrete gap.',
             proposed_followup: 'Evaluate the proposed follow-up.',
+            evidence: {
+              page: 1,
+              section: 'Paper text',
+              quote: 'A complete fixture paper used to verify extraction and analysis.',
+            },
+          }, {
+            title: 'Second fixture follow-up',
+            gap_description: 'The fixture identifies another concrete gap.',
+            proposed_followup: 'Evaluate a second follow-up.',
+            evidence: {
+              page: 1,
+              section: 'Paper text',
+              quote: 'A complete fixture paper used to verify extraction and analysis.',
+            },
           }],
         }),
       },
@@ -261,6 +275,6 @@ describe('discovery run lifecycle', () => {
     llmFails = false;
     const retryAnalysis = await app.request(`/api/papers/${paper.id}/analyze`, { method: 'POST' });
     expect(retryAnalysis.status).toBe(200);
-    expect(await retryAnalysis.json()).toMatchObject({ success: true, ideaCount: 1 });
+    expect(await retryAnalysis.json()).toMatchObject({ success: true, ideaCount: 2 });
   });
 });
